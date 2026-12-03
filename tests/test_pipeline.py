@@ -313,6 +313,14 @@ class TestProcessDirectory:
     def test_quit_cancels_queued_images(self, tmp_path, fake_ollama, monkeypatch, capsys):
         # Simulate 'Q' being pressed before any work starts: nothing should reach the model.
         monkeypatch.setattr(img_tagger, "listen_for_quit", lambda stop_event: stop_event.set())
+        real_run_tasks = img_tagger._run_tasks
+
+        def run_tasks_after_q(image_files, client, backend, model, prompt, workers, stop_event, *args):
+            # The listener runs in its own thread: wait for it, so no worker can start first
+            assert stop_event.wait(timeout=5)
+            return real_run_tasks(image_files, client, backend, model, prompt, workers, stop_event, *args)
+
+        monkeypatch.setattr(img_tagger, "_run_tasks", run_tasks_after_q)
         for i in range(5):
             make_image(tmp_path / f"img{i}.jpg")
 

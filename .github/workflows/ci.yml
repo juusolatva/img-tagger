@@ -63,10 +63,10 @@ jobs:
             exit 1
           }
 
-      # pip users install requirements.txt; it must list exactly the [project] dependencies
+      # pip users install requirements.txt; it must list exactly the [project] dependencies (standard library only)
       - name: Check requirements.txt matches pyproject.toml
         run: |
-          uv run --no-project python - <<'EOF'
+          python3 - <<'EOF'
           import sys, tomllib
           with open("pyproject.toml", "rb") as f:
               declared = sorted(tomllib.load(f)["project"]["dependencies"])

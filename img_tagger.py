@@ -2028,7 +2028,11 @@ def _find_images(directory: str, recursive: bool) -> dict[Path, os.stat_result]:
 
     base_path = _without_leading_parent_refs(Path(directory))
     with _image_parent(base_path / ".image-directory-check"):
-        _check_listable(base_path, directory)
+        # Opening it is enough to know it can be listed: rglob() silently finds nothing in a folder it can't list
+        try:
+            os.scandir(base_path).close()
+        except OSError as error:
+            raise OSError(error.errno, f"Could not list the image folder: {error.strerror}", directory) from error
         files = base_path.rglob("*") if recursive else base_path.iterdir()
         # Reads revalidate ancestors and the opened leaf; this filter only avoids existing links.
         found = {}
@@ -2040,27 +2044,6 @@ def _find_images(directory: str, recursive: bool) -> dict[Path, os.stat_result]:
             ):
                 found[file] = info
         return found
-
-
-def _check_image_folder(directory: str) -> None:
-    """
-    Refuses an image folder _find_images() would refuse (unsafe ancestors or permissions, unlistable),
-    without listing it: main() checks before opening the log, so a refused folder creates no log file.
-
-    Raises:
-        OSError: The folder can't be used (an _UnsafeImagePath, or no permission to list it).
-    """
-    base_path = _without_leading_parent_refs(Path(directory))
-    with _image_parent(base_path / ".image-directory-check"):
-        _check_listable(base_path, directory)
-
-
-def _check_listable(base_path: Path, directory: str) -> None:
-    """Opening it is enough to know it can be listed: rglob() silently finds nothing in a folder it can't list."""
-    try:
-        os.scandir(base_path).close()
-    except OSError as error:
-        raise OSError(error.errno, f"Could not list the image folder: {error.strerror}", directory) from error
 
 
 def _lstat_or_none(path: Path) -> os.stat_result | None:
@@ -2361,6 +2344,7 @@ def clear_directory(
     directory: str,
     recursive: bool = False,
     max_workers: int = 1,
+    image_files: Mapping[Path, os.stat_result] | None = None,
 ) -> None:
     """
     Clears metadata (EXIF, XMP, IPTC) and comments from all supported images in a directory.
@@ -2369,12 +2353,14 @@ def clear_directory(
         directory: The root directory to scan for images.
         recursive: Whether to include subdirectories.
         max_workers: Number of concurrent worker threads (1 to 4).
+        image_files: The _find_images() result if already searched (main() searches before opening the log).
 
     Raises:
         OSError: The folder is missing or refused, like process_directory().
     """
 
-    image_files = _find_images(directory, recursive)
+    if image_files is None:
+        image_files = _find_images(directory, recursive)
     if not image_files:
         print(f"No valid images found in '{directory}'.")
         return
@@ -2405,6 +2391,7 @@ def process_directory(
     clear: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
     max_megapixels: float = DEFAULT_MAX_MEGAPIXELS,
+    image_files: Mapping[Path, os.stat_result] | None = None,
 ) -> None:
     """
     Orchestrates the image tagging process (or clearing when clear=True) for a directory.
@@ -2423,6 +2410,7 @@ def process_directory(
         clear: If True, clears metadata and comments instead of tagging.
         timeout: Seconds to wait for each model reply before that image fails.
         max_megapixels: Pixel budget for the copy of each image sent to the model (0 sends the original).
+        image_files: The _find_images() result if already searched (main() searches before opening the log).
 
     Raises:
         _PromptError: When tagging, prompt.txt exists but can't be used.
@@ -2431,10 +2419,11 @@ def process_directory(
     """
 
     if clear:
-        clear_directory(directory, recursive, max_workers)
+        clear_directory(directory, recursive, max_workers, image_files)
         return
 
-    image_files = _find_images(directory, recursive)
+    if image_files is None:
+        image_files = _find_images(directory, recursive)
     if not image_files:
         print(f"No valid images found in '{directory}'.")
         return
@@ -2578,9 +2567,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {error}")
         return 1
 
-    # Also before the log: a refused folder (e.g. writable by others) leaves no log file behind
+    # Also before the log: a refused folder (e.g. writable by others) leaves no log file behind, and the
+    # search that refuses it is the one the run uses, so the folder can't fail a later check instead
     try:
-        _check_image_folder(args.directory)
+        image_files = _find_images(args.directory, args.recursive)
     except OSError as e:
         print(f"Error: {_shown(str(e))}")
         return 1
@@ -2602,6 +2592,7 @@ def main(argv: list[str] | None = None) -> int:
             clear=args.clear,
             timeout=args.timeout,
             max_megapixels=args.max_pixels,
+            image_files=image_files,
         )
     # The folder itself, e.g. _UnsafeImagePath or no permission to list it (per-image problems are reported per image)
     except OSError as e:
