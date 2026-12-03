@@ -24,17 +24,22 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Lint
-        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
+      # Checksum-verified uv; Dependabot updates the action but not `version`: keep it in step with your local uv
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
-          version-file: requirements-dev.txt
-          args: check --output-format=github
+          version: "0.13.7"
+          python-version: "3.13"
+          enable-cache: false
+
+      # Ruff from uv.lock (hash-checked), so Dependabot's lock updates also move the Ruff version
+      - name: Install Ruff
+        run: uv sync --locked --no-build --only-dev
+
+      - name: Lint
+        run: uv run --no-sync ruff check --output-format=github .
 
       - name: Check formatting
-        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
-        with:
-          version-file: requirements-dev.txt
-          args: format --check --diff
+        run: uv run --no-sync ruff format --check --diff .
 
   lock:
     name: Lockfile
@@ -45,25 +50,32 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-
-      # Checksum-verified uv; Dependabot updates the action but not `version`: keep it in step with your local uv
       - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           version: "0.13.7"
+          python-version: "3.13"
           enable-cache: false
 
-      # Dependabot bumps requirements*.txt but can't regenerate the lock, so fail when they disagree.
-      - name: Check requirements-dev.lock is up to date
+      - name: Check uv.lock is up to date
         run: |
-          cp requirements-dev.lock "$RUNNER_TEMP/relocked.lock"
-          uv pip compile requirements-dev.txt --universal --python-version 3.13 --generate-hashes --no-header -o "$RUNNER_TEMP/relocked.lock"
-          diff -u requirements-dev.lock "$RUNNER_TEMP/relocked.lock" || {
-            echo "::error file=requirements-dev.lock::Lock is out of date; regenerate it as described in AGENTS.md"
+          uv lock --check || {
+            echo "::error file=uv.lock::uv.lock is out of date; run uv lock as described in AGENTS.md"
             exit 1
           }
+
+      # pip users install requirements.txt; it must list exactly the [project] dependencies
+      - name: Check requirements.txt matches pyproject.toml
+        run: |
+          uv run --no-project python - <<'EOF'
+          import sys, tomllib
+          with open("pyproject.toml", "rb") as f:
+              declared = sorted(tomllib.load(f)["project"]["dependencies"])
+          with open("requirements.txt", encoding="utf-8") as f:
+              listed = sorted(line.strip() for line in f if line.strip() and not line.startswith("#"))
+          if declared != listed:
+              print(f"::error file=requirements.txt::requirements.txt {listed} differs from pyproject.toml {declared}")
+              sys.exit(1)
+          EOF
 
   test:
     name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
@@ -83,18 +95,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
+          version: "0.13.7"
           python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: requirements-dev.lock
+          enable-cache: true
+          cache-dependency-glob: uv.lock
 
+      # Hashes from uv.lock are checked; --no-build: every locked package needs wheels for all matrix versions and OSes
       - name: Install dependencies
-        run: |
-          python -m pip install --require-hashes --only-binary :all: -r requirements-dev.lock
+        run: uv sync --locked --no-build
 
       - name: Run tests with coverage
-        run: python -m pytest --cov --cov-report=xml
+        run: uv run --no-sync python -m pytest --cov --cov-report=xml
 
       - name: Upload coverage report
         if: matrix.python-version == '3.14'

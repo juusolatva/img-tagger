@@ -1,3 +1,27 @@
+# Not an installable package: this only declares the dependencies, for uv and its lockfile (uv.lock).
+# requirements.txt repeats [project] dependencies for pip users; CI checks that the two match.
+[project]
+name = "img-tagger"
+version = "0.0.0"
+requires-python = ">=3.13"
+dependencies = [
+    "ollama>=0.6.3",
+    "openai>=3.57.0",
+    "pillow>=13.0.0",
+    "pyexiv2>=2.16.1",
+    "tqdm>=4.70.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
+]
+
+[tool.uv]
+package = false
+
 [tool.ruff]
 target-version = "py313"
 line-length = 120

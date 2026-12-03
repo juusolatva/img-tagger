@@ -577,3 +577,34 @@ class TestLargeImages:
         img_tagger._sanitize_with_pillow(source, io.BytesIO())
         assert seen == [locked, locked]
         assert not img_tagger.large_decode_lock.locked()
+
+
+class TestUnscaledSizeLimit:
+    """An original is held about five times per worker while it is sent, so large ones are refused."""
+
+    def test_max_pixels_zero_refuses_a_large_original(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(img_tagger, "MAX_UNSCALED_BYTES", 10)
+        client = FakeOllamaClient()
+        path = make_image(tmp_path / "a.png")
+        status, _, message, _ = img_tagger.process_single_image(path, client, "ollama", "m", "p", threading.Event(), 0)
+        assert status == "FAILED"
+        assert message.startswith("Image too large to send unscaled")
+        assert "use --max-pixels" in message
+        assert client.calls == []
+
+    def test_failed_copy_does_not_send_a_large_original(self, tmp_path, monkeypatch, capsys):
+        def broken(*args):
+            raise OSError("truncated")
+
+        monkeypatch.setattr(img_tagger, "_scaled_image", broken)
+        monkeypatch.setattr(img_tagger, "MAX_UNSCALED_BYTES", 10)
+        source = make_image(tmp_path / "a.png").read_bytes()
+        with pytest.raises(
+            ValueError, match=r"too large to send unscaled .*could not prepare a scaled copy: truncated"
+        ):
+            img_tagger._model_image(source)
+        assert "sending the original" not in capsys.readouterr().out
+
+    def test_small_original_is_still_sent(self, tmp_path):
+        source = make_image(tmp_path / "a.png").read_bytes()
+        assert img_tagger._model_image(source, 0) == (source, "image/png")

@@ -207,3 +207,14 @@ def test_unreadable_image_is_refused_unchanged(tmp_path, capsys):
     img_tagger.clear_tags(path)
     assert "Failed to clear bogus.png: Unreadable image" in capsys.readouterr().out
     assert path.read_bytes() == b"not an image"
+
+
+def test_results_are_written_whole_lines(tmp_path, monkeypatch):
+    # print() writes text and newline separately, so parallel workers could share a line; tqdm.write() locks
+    lines = []
+    monkeypatch.setattr(img_tagger.tqdm, "write", lambda line, *args, **kwargs: lines.append(line))
+    img_tagger.clear_tags(make_image(tmp_path / "a.jpg"))
+    (tmp_path / "bad.png").write_bytes(b"not an image")
+    img_tagger.clear_tags(tmp_path / "bad.png")
+    assert lines[0] == "  Cleared metadata (pyexiv2) for: a.jpg"
+    assert lines[1].startswith("  Failed to clear bad.png")

@@ -318,10 +318,13 @@ class TestProcessDirectory:
 
         self._run(tmp_path, workers=2)
 
-        out = capsys.readouterr().out
-        assert "Processed images: 0" in out
-        assert "Failed images: 0" in out
+        captured = capsys.readouterr()
+        assert "Processed images: 0" in captured.out
+        assert "Failed images: 0" in captured.out
         assert fake_ollama.instances[-1].calls == []
+        # The bar (on stderr) shows how far the run got; cancelled images don't fill it to 100%
+        assert "0/5" in captured.err
+        assert "5/5" not in captured.err
 
     def test_quit_listener_is_stopped_after_a_normal_run(self, tmp_path, fake_ollama, monkeypatch, capsys):
         # A listener still waiting for 'Q' must be told to stop rather than waited out
@@ -614,9 +617,12 @@ class TestClearDirectory:
         assert not img_tagger.is_already_processed(img)
         assert fake_ollama.instances == []
 
-    def test_clear_directory_nonexistent(self, tmp_path, capsys):
-        img_tagger.clear_directory(str(tmp_path / "does_not_exist"))
-        assert "not a valid directory" in capsys.readouterr().out
+    def test_clear_directory_nonexistent_raises_like_tagging(self, tmp_path):
+        missing = str(tmp_path / "does_not_exist")
+        with pytest.raises(FileNotFoundError):
+            img_tagger.process_directory(missing)
+        with pytest.raises(FileNotFoundError):
+            img_tagger.clear_directory(missing)
 
 
 class TestSnapshotPipeline:

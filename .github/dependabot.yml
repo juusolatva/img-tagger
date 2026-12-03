@@ -14,11 +14,11 @@ updates:
     commit-message:
       prefix: ci
 
-  # Dependabot's pip updater reads only *.txt/*.in files, so its PRs bump the bounds in requirements*.txt
-  # (and the ruff pin) but never requirements-dev.lock. The `lock` CI job fails until the lock is
-  # regenerated on the PR branch (see AGENTS.md).
-  - package-ecosystem: pip
+  # lockfile-only: Dependabot updates uv.lock (Ruff included) but never the >= bounds in pyproject.toml,
+  # so requirements.txt, which repeats them for pip users, stays in step without manual work.
+  - package-ecosystem: uv
     directory: /
+    versioning-strategy: lockfile-only
     schedule:
       interval: weekly
     cooldown:
