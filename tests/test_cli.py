@@ -451,7 +451,7 @@ class TestMaxPixels:
         make_image(tmp_path / "a.png")
         budgets = []
 
-        def fake_get_tags(client, model, img_path, prompt, max_megapixels, data=None):
+        def fake_get_tags(client, model, img_path, prompt, max_megapixels, data=None, label=None):
             budgets.append(max_megapixels)
             return ", ".join(SAMPLE_TAGS)
 

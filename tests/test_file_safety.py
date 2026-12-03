@@ -892,7 +892,8 @@ def test_temporary_is_synced_before_it_replaces_the_image(tmp_path, monkeypatch)
     real_fsync, real_replace = os.fsync, img_tagger.robust_replace
 
     def fsync(fd):
-        events.append("fsync")
+        info = os.fstat(fd)
+        events.append(("fsync", info.st_ino, stat.S_IMODE(info.st_mode)))
         real_fsync(fd)
 
     def replace(*args, **kwargs):
@@ -901,5 +902,10 @@ def test_temporary_is_synced_before_it_replaces_the_image(tmp_path, monkeypatch)
 
     monkeypatch.setattr(img_tagger.os, "fsync", fsync)
     monkeypatch.setattr(img_tagger, "robust_replace", replace)
-    img_tagger.clear_tags(make_image(tmp_path / "a.png"))
-    assert events == ["fsync", "replace"]
+    image = make_image(tmp_path / "a.png")
+    image.chmod(0o640)
+    img_tagger.clear_tags(image)
+    # The synced file is the one that became the image, with the source's permissions already restored
+    info = image.stat()
+    expected_mode = stat.S_IMODE(info.st_mode)
+    assert events == [("fsync", info.st_ino, expected_mode), "replace"]

@@ -15,6 +15,7 @@ import contextlib
 import errno
 import importlib
 import io
+import itertools
 import json
 import logging
 import math
@@ -88,7 +89,7 @@ MAX_LOGGED_REPLY_CHARS = 4000
 MAX_TAG_LENGTH = 64
 MIN_TAGS = 6  # fewer tags in a reply fail the image
 MAX_TAGS = 12
-MAX_JSON_LIST_STARTS = 32  # "[" positions _json_list() tries
+MAX_JSON_LIST_STARTS = 32  # embedded lists _json_lists() tries
 MODEL_JPEG_QUALITY = 90
 
 DEFAULT_PROMPT = (
@@ -941,9 +942,10 @@ def _image_edit(
                         )
                     yield data, output
                     output.flush()
-                    # On disk before the rename: a crash must not leave an empty file in place of the image
-                    os.fsync(output.fileno())
                     _apply_permissions(output, original, attributes, path.name)
+                    # Data and restored permissions on disk before the rename: a crash must not leave an
+                    # empty file, or one with the temporary's permissions, in place of the image
+                    os.fsync(output.fileno())
                     _check_replacement(temporary, parent_fd, temp_stat)
                     # Unchanged, not just the same file: an edit by another program meanwhile must not be overwritten
                     _check_replacement(path, parent_fd, original, _same_version)
@@ -1110,7 +1112,9 @@ def _pyexiv2_edited(data: bytes, edit: Callable[[Any], None]) -> bytes:
         return img.get_bytes()
 
 
-def write_metadata(image_path: str, tags_list: list[str], expected: os.stat_result | None = None) -> None:
+def write_metadata(
+    image_path: str, tags_list: list[str], expected: os.stat_result | None = None, label: str | None = None
+) -> None:
     """
     Writes tags to image metadata (JPEG, WebP, PNG) using pyexiv2.
 
@@ -1122,6 +1126,7 @@ def write_metadata(image_path: str, tags_list: list[str], expected: os.stat_resu
         image_path: The path to the target image file.
         tags_list: A list of strings representing the tags to embed.
         expected: The stat of the snapshot the tags describe; a file changed since then is refused.
+        label: How warnings name the image (default its file name).
     """
 
     marker = PROCESSED_MARKER
@@ -1144,7 +1149,7 @@ def write_metadata(image_path: str, tags_list: list[str], expected: os.stat_resu
             if not _is_corrupt_metadata_error(e):
                 raise
             _warn(
-                f"Corrupted metadata in {Path(image_path).name} ({e}); "
+                f"Corrupted metadata in {label or Path(image_path).name} ({e}); "
                 "re-saving it with Pillow before tagging (JPEG/WebP are re-encoded)"
             )
             # Pillow runs outside the lock, so other workers' pyexiv2 calls aren't held up by the re-encode
@@ -1228,7 +1233,11 @@ def _gif_byte(data: bytes, position: int) -> int:
 
 
 def tag_image(
-    image_path: str, tags_list: list[str], fmt: str | None = None, expected: os.stat_result | None = None
+    image_path: str,
+    tags_list: list[str],
+    fmt: str | None = None,
+    expected: os.stat_result | None = None,
+    label: str | None = None,
 ) -> None:
     """
     Embeds a list of tags into an image's metadata.
@@ -1242,6 +1251,7 @@ def tag_image(
         fmt: The image format (e.g., 'JPEG'). If None, it will be determined from the file.
         expected: The stat of the snapshot the tags describe (_read_image_snapshot()); if the file
             was replaced or modified since then, tagging fails instead of mislabeling the new content.
+        label: How warnings name the image (default its file name).
     """
 
     img_path = Path(image_path)
@@ -1253,7 +1263,7 @@ def tag_image(
 
     try:
         if fmt in PYEXIV2_FORMATS:
-            write_metadata(image_path, tags_list, expected)
+            write_metadata(image_path, tags_list, expected, label)
         elif fmt == "GIF":
             write_gif_tags(image_path, tags_list, expected)
         else:
@@ -1382,7 +1392,7 @@ def _scaled_image(source: bytes, max_megapixels: float) -> tuple[bytes, str]:
             scale = math.sqrt(budget / (img.width * img.height))
             img.draft("RGB", (math.ceil(img.width * scale), math.ceil(img.height * scale)))
         _check_decode_size(img, 1, "scale for the model")  # after draft(): the size libjpeg will decode
-        frame = ImageOps.exif_transpose(img)  # a copy of the first frame, upright
+        frame = ImageOps.exif_transpose(_reduced(img, budget))  # a copy of the first frame, upright
 
     if frame.mode in {"I;16", "I;16B", "I;16L"}:
         frame = frame.convert("I").point(lambda value: value / 256).convert("L")  # 16-bit PNG: keep the range
@@ -1405,6 +1415,25 @@ def _scaled_image(source: bytes, max_megapixels: float) -> tuple[bytes, str]:
     return output.getvalue(), MIME_TYPES["JPEG"]
 
 
+# Modes Image.reduce() averages correctly (palette indices can't be averaged; "1" and "I;16" are refused)
+REDUCIBLE_MODES = frozenset({"L", "LA", "RGB", "RGBA", "I", "F", "CMYK", "YCbCr"})
+
+
+def _reduced(img: Image.Image, budget: float) -> Image.Image:
+    """
+    The decoded first frame shrunk by the largest whole factor that keeps it at least budget pixels,
+    before _scaled_image() copies it: a big image is then held at full size once, not three times
+    (decode, upright copy, mode conversion), which matters with several workers.
+    """
+
+    factor = math.isqrt(int(img.width * img.height // budget))
+    if factor < 2 or img.mode not in REDUCIBLE_MODES:
+        return img
+    reduced = img.reduce(factor)
+    reduced.info = dict(img.info)  # the EXIF orientation, for exif_transpose()
+    return reduced
+
+
 def get_tags_ollama(
     client: Any,
     model: str,
@@ -1413,6 +1442,7 @@ def get_tags_ollama(
     max_megapixels: float = DEFAULT_MAX_MEGAPIXELS,
     *,
     data: bytes | None = None,
+    label: str | None = None,
 ) -> str:
     """
     Sends an image and prompt to an Ollama server for tag generation.
@@ -1424,13 +1454,16 @@ def get_tags_ollama(
         prompt: The prompt instructions for generating tags.
         max_megapixels: Pixel budget for the copy sent (see _model_image(); 0 sends the original).
         data: An already read snapshot of the image (_read_image_snapshot()); read from img_path if None.
+        label: How warnings name the image (default its file name).
 
     Returns:
         A string containing the generated tags from the model response.
     """
 
     logger.debug(f"Requesting tags from Ollama ({model}) for {img_path}")
-    data, _ = _model_image(_read_image_bytes(img_path) if data is None else data, max_megapixels, Path(img_path).name)
+    data, _ = _model_image(
+        _read_image_bytes(img_path) if data is None else data, max_megapixels, label or Path(img_path).name
+    )
     response = client.chat(
         model=model,
         messages=[{"role": "user", "content": prompt, "images": [data]}],
@@ -1448,6 +1481,7 @@ def get_tags_lm_studio(
     max_megapixels: float = DEFAULT_MAX_MEGAPIXELS,
     *,
     data: bytes | None = None,
+    label: str | None = None,
 ) -> str:
     """
     Encodes the image to base64 and sends a request to an LM Studio server.
@@ -1459,6 +1493,7 @@ def get_tags_lm_studio(
         prompt: The text prompt for generating tags.
         max_megapixels: Pixel budget for the copy sent (see _model_image(); 0 sends the original).
         data: An already read snapshot of the image (_read_image_snapshot()); read from img_path if None.
+        label: How warnings name the image (default its file name).
 
     Returns:
         A string containing the generated tags from the response content.
@@ -1466,7 +1501,7 @@ def get_tags_lm_studio(
 
     logger.debug(f"Requesting tags from LM Studio ({model}) for {img_path}")
     data, mime_type = _model_image(
-        _read_image_bytes(img_path) if data is None else data, max_megapixels, Path(img_path).name
+        _read_image_bytes(img_path) if data is None else data, max_megapixels, label or Path(img_path).name
     )
     base64_image = base64.b64encode(data).decode("utf-8")
 
@@ -1515,12 +1550,16 @@ def _json_list(raw_output: str) -> list | None:
     (so "Image [1]: [...]" finds the tag list), else the first list found (None if there is none).
     """
 
-    first = None
+    first = first_with_strings = None
     for candidate in _json_lists(raw_output):
-        if any(isinstance(x, str) for x in candidate):
+        strings = [x for x in candidate if isinstance(x, str)]
+        # A list of explanations before the tag list is no answer: prefer one with enough usable tags
+        if normalize_tags([x.strip().lower() for x in strings]) is not None:
             return candidate
+        if strings and first_with_strings is None:
+            first_with_strings = candidate
         first = candidate if first is None else first
-    return first
+    return first_with_strings or first
 
 
 def _json_lists(raw_output: str) -> Generator[list]:
@@ -1534,19 +1573,16 @@ def _json_lists(raw_output: str) -> Generator[list]:
         if isinstance(parsed, list):
             yield parsed
     decoder = json.JSONDecoder()
-    start = raw_output.find("[")
-    # Each attempt may scan to the end of the reply, so try only the first few brackets
-    for _ in range(MAX_JSON_LIST_STARTS):
-        if start == -1:
-            return
+    # Only lists that open with a string, also inside a list ([["tag", ...]]): prose brackets such as
+    # "[1]" aren't tried. Each attempt may scan to the end of the reply, so the attempts are capped.
+    starts = (match.start() for match in _JSON_STRING_LIST_START.finditer(raw_output))
+    for start in itertools.islice(starts, MAX_JSON_LIST_STARTS):
         try:
             candidate, _ = decoder.raw_decode(raw_output, start)
         except (ValueError, RecursionError):
-            pass
-        else:
-            if isinstance(candidate, list):
-                yield candidate
-        start = raw_output.find("[", start + 1)  # also inside a list: [["tag", ...]]
+            continue
+        if isinstance(candidate, list):
+            yield candidate
 
 
 def parse_model_output(raw_output: str | None) -> list[str] | None:
@@ -1618,6 +1654,7 @@ def parse_model_output(raw_output: str | None) -> list[str] | None:
     return normalize_tags([tag.strip("\"'").lower() for tag in pieces if tag])
 
 
+_JSON_STRING_LIST_START = re.compile(r'\[\s*"')
 _LIST_MARKER = re.compile(r"^(?:[-•★●*]|\d+\.)\s+")
 
 
@@ -1827,7 +1864,7 @@ def process_single_image(
     start = time.monotonic()  # Start timing the actual processing
     try:
         get_tags = get_tags_ollama if backend == "ollama" else get_tags_lm_studio
-        raw_output = get_tags(client, model, img_path, prompt, max_megapixels, data=data)
+        raw_output = get_tags(client, model, img_path, prompt, max_megapixels, data=data, label=name)
 
         # Parse model output robustly (handles JSON, bullets, intro text, or comma-separated)
         parsed_tags = parse_model_output(raw_output)
@@ -1843,7 +1880,7 @@ def process_single_image(
                 time.monotonic() - start,
             )
 
-        tag_image(str(img_path), parsed_tags, fmt=fmt, expected=snapshot)
+        tag_image(str(img_path), parsed_tags, fmt=fmt, expected=snapshot, label=name)
         logger.info(f"Tagged {name} in {time.monotonic() - start:.1f}s with {parsed_tags}")
         return (
             "SUCCESS",
@@ -2102,27 +2139,27 @@ def _run_tasks(
     """
 
     stats = _RunStats()
+    labels = {img_path: _image_label(img_path, root) for img_path in image_files}
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        labels = {img_path: _image_label(img_path, root) for img_path in image_files}
-        future_to_image = {
-            executor.submit(
-                process_single_image,
-                img_path,
-                client,
-                backend,
-                model,
-                prompt,
-                stop_event,
-                max_megapixels,
-                found,
-                labels[img_path],
-            ): labels[img_path]
-            for img_path, found in image_files.items()
-        }
-
         try:
+            future_to_image = {
+                executor.submit(
+                    process_single_image,
+                    img_path,
+                    client,
+                    backend,
+                    model,
+                    prompt,
+                    stop_event,
+                    max_megapixels,
+                    found,
+                    labels[img_path],
+                ): labels[img_path]
+                for img_path, found in image_files.items()
+            }
+
             _collect_results(future_to_image, stop_event, stats)
-        except KeyboardInterrupt:
+        except KeyboardInterrupt:  # also while submitting: queued images must be cancelled
             stop_event.set()  # else the executor runs every queued image before it lets go
             raise
 
@@ -2136,23 +2173,42 @@ def _collect_results(future_to_image: dict[Future, str], stop_event: threading.E
     stopped_notified = False
     with tqdm(total=len(future_to_image), desc="Processing images") as progress:
         while pending:
-            # A timeout, so Ctrl+C gets through on Windows too, where a wait without one can't be interrupted
             try:
-                done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                stopped_notified = _record_finished(
+                    future_to_image, pending, stop_event, stats, progress, stopped_notified
+                )
             except KeyboardInterrupt:
                 if stats.interrupted:
                     raise
                 stats.interrupted = True
                 stop_event.set()
-                continue
-            if stop_event.is_set() and not stopped_notified:
-                reason = "Ctrl+C" if stats.interrupted else "Q pressed"
-                tqdm.write(f"  [!] Stop signal received ({reason}). Finishing currently running tasks...")
-                logger.info(f"Stop requested ({reason}); finishing in-flight images, cancelling queued ones")
-                stopped_notified = True
-            for future in done:
-                _record_result(stats, future, future_to_image[future])
-            progress.update(len(done))
+
+
+def _record_finished(
+    future_to_image: dict[Future, str],
+    pending: set[Future],
+    stop_event: threading.Event,
+    stats: _RunStats,
+    progress: tqdm,
+    stopped_notified: bool,
+) -> bool:
+    """
+    Waits briefly for tasks to finish and records them, removing each from pending only as it is
+    recorded: a Ctrl+C in between leaves the rest for the next call. Returns whether the stop was announced.
+    """
+
+    # A timeout, so Ctrl+C gets through on Windows too, where a wait without one can't be interrupted
+    done, _ = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+    if stop_event.is_set() and not stopped_notified:
+        reason = "Ctrl+C" if stats.interrupted else "Q pressed"
+        tqdm.write(f"  [!] Stop signal received ({reason}). Finishing currently running tasks...")
+        logger.info(f"Stop requested ({reason}); finishing in-flight images, cancelling queued ones")
+        stopped_notified = True
+    for future in done:
+        pending.discard(future)
+        _record_result(stats, future, future_to_image[future])
+        progress.update()
+    return stopped_notified
 
 
 def _image_label(img_path: Path, root: Path | None) -> str:

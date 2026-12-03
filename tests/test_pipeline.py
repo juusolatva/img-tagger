@@ -703,19 +703,46 @@ class TestCtrlC:
             img_tagger._run_tasks(images, FakeOllamaClient(), "ollama", "m", "p", 1, event)
         assert event.is_set()
 
-    def test_ctrl_c_outside_the_wait_still_cancels_queued_images(self, tmp_path, monkeypatch):
+    def test_ctrl_c_while_recording_stops_like_q(self, tmp_path, monkeypatch):
+        # Outside the wait too, the first Ctrl+C must not lose the report or let queued images run
+        images = {make_image(tmp_path / f"img{i}.jpg"): None for i in range(5)}
+        client = FakeOllamaClient()
+        event = threading.Event()
+        real_record = img_tagger._record_result
+        calls = []
+
+        def interrupted_once(*args):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            real_record(*args)
+
+        monkeypatch.setattr(img_tagger, "_record_result", interrupted_once)
+        stats = img_tagger._run_tasks(images, client, "ollama", "m", "p", 1, event)
+        assert stats.interrupted
+        assert event.is_set()
+        assert len(client.calls) < len(images)
+
+    def test_ctrl_c_while_submitting_cancels_queued_images(self, tmp_path, monkeypatch):
         images = {make_image(tmp_path / f"img{i}.jpg"): None for i in range(5)}
         client = FakeOllamaClient()
         event = threading.Event()
 
-        def interrupted(*args):
-            raise KeyboardInterrupt
+        class InterruptedExecutor(img_tagger.ThreadPoolExecutor):
+            submitted = 0
 
-        monkeypatch.setattr(img_tagger, "_record_result", interrupted)
+            def submit(self, *args, **kwargs):
+                InterruptedExecutor.submitted += 1
+                if InterruptedExecutor.submitted == 3:
+                    raise KeyboardInterrupt
+                return super().submit(*args, **kwargs)
+
+        monkeypatch.setattr(img_tagger, "ThreadPoolExecutor", InterruptedExecutor)
         with pytest.raises(KeyboardInterrupt):
             img_tagger._run_tasks(images, client, "ollama", "m", "p", 1, event)
         assert event.is_set()
-        assert len(client.calls) < len(images)
+        # Two were submitted; at most the one the worker had already started reaches the model
+        assert len(client.calls) <= 1
 
 
 def test_unexpected_task_error_is_listed_in_the_report(tmp_path, monkeypatch, capsys):

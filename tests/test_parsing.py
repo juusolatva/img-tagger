@@ -341,6 +341,21 @@ class TestParseModelOutputEdgeCases:
         # "[1]: [...]" is no JSON; the tag list must still be found instead of being split on commas
         assert parse_model_output('Image [1]: ["photo", "sunset", "beach", "ocean", "sky", "clouds"]') == SIX
 
+    def test_explanatory_json_list_before_the_tag_list(self):
+        raw = (
+            'I looked at ["the colours", "the text"] and chose: ["photo", "sunset", "beach", "ocean", "sky", "clouds"]'
+        )
+        assert parse_model_output(raw) == SIX
+
+    def test_json_tag_list_after_many_prose_brackets(self):
+        raw = " ".join(f"[{n}]" for n in range(100)) + ' ["photo", "sunset", "beach", "ocean", "sky", "clouds"]'
+        assert parse_model_output(raw) == SIX
+
+    def test_many_unterminated_string_lists_do_not_take_long(self):
+        start = time.monotonic()
+        assert parse_model_output('["a ' * 50_000) is None
+        assert time.monotonic() - start < 5
+
     def test_nested_json_list_uses_the_inner_list(self):
         assert parse_model_output('[["photo", "sunset", "beach", "ocean", "sky", "clouds"]]') == SIX
 

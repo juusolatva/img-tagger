@@ -519,3 +519,35 @@ class TestLargeImages:
         assert status == "FAILED"
         assert message.startswith("Image too large to scale for the model")
         assert client.calls == []  # not sent as the original instead
+
+    @pytest.fixture
+    def reduce_calls(self, monkeypatch):
+        calls = []
+        real_reduce = Image.Image.reduce
+
+        def reduce(self, *args, **kwargs):
+            calls.append(self.mode)
+            return real_reduce(self, *args, **kwargs)
+
+        monkeypatch.setattr(Image.Image, "reduce", reduce)
+        return calls
+
+    def test_large_image_is_reduced_before_its_copies_and_stays_upright(self, tmp_path, reduce_calls):
+        # Shrinking first means several workers don't each hold three full-size copies
+        exif = Image.Exif()
+        exif[0x0112] = 6  # rotate 90 degrees to display
+        path = tmp_path / "wide.png"
+        Image.new("RGB", (4000, 1000), "red").save(path, exif=exif)
+        sent, _ = img_tagger._model_image(path.read_bytes())
+        assert reduce_calls == ["RGB"]
+        with Image.open(io.BytesIO(sent)) as img:
+            assert img.height > img.width  # the orientation survived the reduced copy
+            assert img.width * img.height <= 1_000_000
+
+    def test_palette_image_is_not_reduced(self, tmp_path, reduce_calls):
+        # Averaging palette indices would mix unrelated colours
+        path = tmp_path / "palette.png"
+        Image.new("P", (4000, 1000)).save(path)
+        _, mime = img_tagger._model_image(path.read_bytes())
+        assert reduce_calls == []
+        assert mime == "image/png"

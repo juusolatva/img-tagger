@@ -191,7 +191,7 @@ If pyexiv2 reports broken metadata, img tagger prints `Warning: Corrupted metada
 | JPEG | Re-encoded (quality 95). EXIF (incl. orientation and GPS), XMP, IPTC, ICC profile and DPI are dropped, so a photo may show up rotated. |
 | WebP | Re-encoded as **lossy** (quality 95), even if it was lossless. EXIF, XMP, IPTC and ICC profile are dropped. |
 | PNG | Stays lossless with its ICC profile, but loses text chunks, DPI, EXIF, XMP and IPTC. |
-| Animated WebP / APNG | Keep frames, timing and loop count. Very large animations (over 250 million pixels in total) fail with `Animation too large to repair`. |
+| Animated WebP / APNG | Keep frames, timing and loop count. Images over 250 million pixels (all frames counted) fail with `Image too large to repair`. |
 
 ## Customising the prompt
 
