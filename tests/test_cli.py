@@ -330,6 +330,17 @@ class TestFolderPaths:
         assert code == 1
         assert f"Error: Image folder must not be writable by its group or other users (chmod go-w): {folder}" in out
 
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX folder permissions")
+    def test_refused_folder_creates_no_log(self, capsys, tmp_path):
+        folder = tmp_path / "shared"
+        folder.mkdir()
+        folder.chmod(0o775)
+        log = tmp_path / "logs" / "run.log"
+        code, out = call_main(capsys, str(folder), "--log", str(log))
+        assert code == 1
+        assert "Error: Image folder must not be writable" in out
+        assert not log.parent.exists()  # neither the log nor its folder
+
 
 @pytest.fixture
 def restore_logging():

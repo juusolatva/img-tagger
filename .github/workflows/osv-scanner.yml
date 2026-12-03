@@ -27,7 +27,6 @@ jobs:
     uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
     with:
       scan-args: |-
-        --lockfile=requirements.txt:requirements-dev.lock
         --no-resolve
         -r
         ./
@@ -42,7 +41,6 @@ jobs:
     with:
       upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
       scan-args: |-
-        --lockfile=requirements.txt:requirements-dev.lock
         --no-resolve
         -r
         ./

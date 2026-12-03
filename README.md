@@ -184,13 +184,13 @@ Tagging replaces only the three fields above. Everything else (other EXIF such a
 
 ### Repairing corrupted metadata
 
-If pyexiv2 reports broken metadata, img tagger prints `Warning: Corrupted metadata in <name> ...; re-saving it with Pillow`, re-saves the image with Pillow and tags the repaired copy. The repair has side effects:
+If pyexiv2 reports broken metadata, img tagger prints `Warning: Corrupted metadata in <name> ...; re-saving it with Pillow`, re-saves the image with Pillow and tags the repaired copy. The ICC profile is kept, and so is the EXIF orientation when tagging (if it can still be read), matching what a normal edit keeps; `--clear` removes the orientation either way. The repair has side effects:
 
 | Format | Effect |
 |---|---|
-| JPEG | Re-encoded (quality 95). EXIF (incl. orientation and GPS), XMP, IPTC, ICC profile and DPI are dropped, so a photo may show up rotated. |
-| WebP | Re-encoded as **lossy** (quality 95), even if it was lossless. EXIF, XMP, IPTC and ICC profile are dropped. |
-| PNG | Stays lossless with its ICC profile, but loses text chunks, DPI, EXIF, XMP and IPTC. |
+| JPEG | Re-encoded (quality 95). Other EXIF (incl. GPS), XMP, IPTC and DPI are dropped. |
+| WebP | Re-encoded as **lossy** (quality 95), even if it was lossless. Other EXIF, XMP and IPTC are dropped. |
+| PNG | Stays lossless, but loses text chunks, DPI, other EXIF, XMP and IPTC. |
 | Animated WebP / APNG | Keep frames, timing and loop count. Images over 250 million pixels (all frames counted) fail with `Image too large to repair`. |
 
 ## Customising the prompt
@@ -295,8 +295,8 @@ python img_tagger.py path/to/images --clear
 ## Known limitations
 
 - **Animated images**: the model sees only the first frame, so an animation with a blank first frame gets tags like `blank, white`.
-- **Original-file sends** (`--max-pixels 0` or a failed copy) include metadata and aren't rotated upright.
-- **Repairs** of corrupted metadata re-encode JPEG/WebP and drop other metadata.
+- **Original-file sends** (`--max-pixels 0` or a failed copy) include metadata and aren't rotated upright. Originals over 32 MiB aren't sent: the image fails with `Image too large to send unscaled` (the server would scale it down anyway).
+- **Repairs** of corrupted metadata re-encode JPEG/WebP and drop metadata other than the ICC profile and (when tagging) the orientation.
 - **Keywords**: IPTC keywords aren't updated, and existing XMP keywords are replaced.
 - **No forced re-tagging**: tagged images are always skipped.
 - **MPO JPEGs** (several images in one file, from some cameras and phones) aren't supported.
@@ -306,11 +306,13 @@ python img_tagger.py path/to/images --clear
 ## Development
 
 ```bash
-python -m pip install -r requirements-dev.txt
-python -m pytest            # offline: generated images, fake model servers
-python -m pytest --cov      # with coverage, like CI
-ruff check . && ruff format --check .
+uv sync                           # the locked versions CI tests (uv.lock), into .venv
+uv run python -m pytest           # offline: generated images, fake model servers
+uv run python -m pytest --cov     # with coverage, like CI
+uv run ruff check . && uv run ruff format --check .
 ```
+
+Without uv: `python -m pip install -r requirements.txt --group dev` (pip 25.1 or newer) installs the same packages, but not the locked versions.
 
 - [AGENTS.md](AGENTS.md): architecture, design rules, CI and maintenance notes
 - [TESTING.md](TESTING.md): manual test checklist, including tagging-quality runs against real models

@@ -207,3 +207,16 @@ def test_unreadable_image_is_refused_unchanged(tmp_path, capsys):
     img_tagger.clear_tags(path)
     assert "Failed to clear bogus.png: Unreadable image" in capsys.readouterr().out
     assert path.read_bytes() == b"not an image"
+
+
+def test_parallel_results_are_written_whole_lines(tmp_path, capsys):
+    # print() writes text and newline separately, so parallel workers could share a line;
+    # tqdm.write() keeps them together. Runs the real writer with 4 workers.
+    names = [f"img{i:02}.png" for i in range(40)]
+    for name in names:
+        make_image(tmp_path / name)
+    img_tagger.clear_directory(str(tmp_path), max_workers=4)
+    lines = capsys.readouterr().out.splitlines()
+    results = [line for line in lines if line.startswith("  ")]
+    assert sorted(results) == sorted(f"  Cleared metadata (pyexiv2) for: {name}" for name in names)
+    assert lines[-1] == "Done: 40 cleared, 0 failed."

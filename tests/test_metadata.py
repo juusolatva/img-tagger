@@ -18,7 +18,7 @@ from conftest import (
     make_image,
     read_metadata,
 )
-from PIL import Image
+from PIL import Image, ImageCms
 
 import img_tagger
 
@@ -177,6 +177,36 @@ class TestWriteMetadata:
         expected_format = {".jpg": "JPEG", ".png": "PNG", ".webp": "WEBP"}[static_image.suffix]
         assert img_tagger.get_image_format(static_image) == expected_format
         assert leftover_temp_files(static_image.parent) == []
+
+    @pytest.mark.parametrize("fmt", ["JPEG", "WEBP", "PNG"])
+    @pytest.mark.parametrize("edit", ["tag", "clear"])
+    def test_repair_keeps_what_the_normal_edit_keeps(self, tmp_path, monkeypatch, fmt, edit):
+        # Tagging keeps other EXIF (so the orientation) and the ICC profile; clearing strips EXIF but not ICC
+        icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        path = tmp_path / f"a.{fmt.lower()}"
+        Image.new("RGB", (20, 10), "red").save(path, fmt, icc_profile=icc, exif=exif)
+        real_image = img_tagger.pyexiv2.ImageData
+        attempts = []
+
+        def flaky_image(*args, **kwargs):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError("Image data is corrupt")
+            return real_image(*args, **kwargs)
+
+        monkeypatch.setattr(img_tagger.pyexiv2, "ImageData", flaky_image)
+        if edit == "tag":
+            img_tagger.write_metadata(str(path), SAMPLE_TAGS)
+        else:
+            img_tagger.clear_tags(path)
+        monkeypatch.setattr(img_tagger.pyexiv2, "ImageData", real_image)
+
+        with Image.open(path) as img:
+            assert img.info.get("icc_profile") == icc
+            assert img.getexif().get(0x0112) == (6 if edit == "tag" else None)
+        assert img_tagger.is_already_processed(path) == (edit == "tag")
 
     def test_pillow_repair_runs_outside_the_metadata_lock(self, static_image, monkeypatch, capsys):
         real_image, real_sanitize = img_tagger.pyexiv2.ImageData, img_tagger._sanitize_with_pillow

@@ -91,7 +91,7 @@ Which apps display the tags hasn't been checked. When you know, add the result t
 
 ## 7. Dependency minimums
 
-CI tests only the versions in `requirements-dev.lock`; the `>=` bounds in `requirements.txt` were never tested as minimums. Re-test when a bound changes.
+CI tests only the versions in `uv.lock`; the `>=` bounds in `requirements.txt` (and `pyproject.toml`) were never tested as minimums. Re-test when a bound changes.
 
 - [ ] Fresh virtual environment on Python 3.13 with the exact minimums, then `python3 -m pytest`:
 

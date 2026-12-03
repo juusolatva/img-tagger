@@ -79,6 +79,9 @@ DEFAULT_HOSTS = {"ollama": "http://localhost:11434", "lm-studio": "http://localh
 DEFAULT_MAX_MEGAPIXELS = 1.0
 # Larger files are refused before they are read into memory (each worker holds a few copies of an image)
 MAX_IMAGE_BYTES = 256 * 1024 * 1024
+# Largest original sent unscaled (--max-pixels 0 or a failed copy): it is held about five times per worker
+# (bytes, base64, data URL, request body), and servers scale images down for the model anyway
+MAX_UNSCALED_BYTES = 32 * 1024 * 1024
 # Pixels (frames x width x height) Pillow may decode for one image: the copy for the model and the metadata
 # repair. Enough for 200 MP phone photos; it replaces Pillow's own limit (a warning over ~89 MP printed over
 # the progress bar, an error over ~179 MP), which applied even where nothing is decoded.
@@ -97,6 +100,7 @@ JSON_SCAN_BUDGET_FACTOR = 4
 # Failed attempts _json_lists() makes per reply: each error message costs a pass over the text before it
 MAX_JSON_FAILURES = 1000
 MODEL_JPEG_QUALITY = 90
+ORIENTATION_TAG = 0x0112  # EXIF Orientation
 
 DEFAULT_PROMPT = (
     "Analyze this image, which could be an internet meme, screenshot, artwork, or photograph. "
@@ -1065,23 +1069,30 @@ def robust_replace(src: Path, dst: Path, *, parent_fd: int | None = None, source
     raise OSError(f"Failed to replace {dst} with {src} after retries: {last_error}") from last_error
 
 
-def _sanitize_with_pillow(src: Path | str | bytes, dst: BinaryIO, fmt: str | None = None) -> None:
+def _sanitize_with_pillow(
+    src: Path | str | bytes, dst: BinaryIO, fmt: str | None = None, keep_orientation: bool = False
+) -> None:
     """
     Re-saves an image with Pillow to strip broken metadata headers, keeping every
     frame, per-frame duration and loop count of animated images (WebP, APNG).
+
+    Like the edit it stands in for: the ICC profile is kept (pyexiv2 never touches it), and with
+    keep_orientation (tagging, which keeps other EXIF) so is the EXIF orientation, if Pillow can read it.
 
     Args:
         src: A guarded image path or source byte snapshot.
         dst: The retained temporary file object to write the sanitized copy to.
         fmt: Pillow format name to save as; defaults to the source image's format.
+        keep_orientation: Write the source's EXIF orientation into the copy (otherwise it has no EXIF).
     """
 
     with _open_pillow(src) as img:
         fmt = fmt or img.format
         # Every frame is decoded and Pillow's writers keep them all: bound the total before decoding any
         with _decode_slot(img, getattr(img, "n_frames", 1), "repair"):
+            kept = _kept_by_repair(img, keep_orientation)
             if not getattr(img, "is_animated", False):
-                img.save(dst, format=fmt, quality=95)
+                img.save(dst, format=fmt, quality=95, **kept)
                 return
 
             durations = []
@@ -1096,7 +1107,27 @@ def _sanitize_with_pillow(src: Path | str | bytes, dst: BinaryIO, fmt: str | Non
                 save_all=True,
                 duration=durations,
                 loop=img.info.get("loop", 0),
+                **kept,
             )
+
+
+def _kept_by_repair(img: Image.Image, keep_orientation: bool) -> dict[str, Any]:
+    """Pillow save() arguments carrying the ICC profile and, if asked and readable, the EXIF orientation."""
+
+    kept: dict[str, Any] = {}
+    if icc_profile := img.info.get("icc_profile"):
+        kept["icc_profile"] = icc_profile
+    if keep_orientation:
+        try:
+            orientation = img.getexif().get(ORIENTATION_TAG)
+        except Exception as error:  # noqa: BLE001 - the EXIF is corrupt to begin with; nothing to keep then
+            logger.debug(f"Orientation unreadable during repair: {error!r}")
+            orientation = None
+        if isinstance(orientation, int) and 2 <= orientation <= 8:  # 1 is upright: nothing to keep
+            exif = Image.Exif()
+            exif[ORIENTATION_TAG] = orientation
+            kept["exif"] = exif
+    return kept
 
 
 def _is_corrupt_metadata_error(error: RuntimeError) -> bool:
@@ -1165,7 +1196,7 @@ def write_metadata(
             )
             # Pillow runs outside the lock, so other workers' pyexiv2 calls aren't held up by the re-encode
             repaired = io.BytesIO()
-            _sanitize_with_pillow(source, repaired)
+            _sanitize_with_pillow(source, repaired, keep_orientation=True)
             tagged = _pyexiv2_edited(repaired.getvalue(), write_tags)  # a second failure propagates
         output.write(tagged)
 
@@ -1348,11 +1379,13 @@ def clear_tags(image_path: Path | str, found: os.stat_result | None = None, labe
             message = _clear_gif(source, output) if gif else _clear_standard(source, output, fmt, name)
         separator = ": " if gif else " for: "
         logger.info(f"{message}{separator}{name}")
-        print(f"  {message}{separator}{_shown(name)}")
+        # tqdm.write() holds a lock for the line and its newline: print() from parallel workers can
+        # write two results on one line
+        tqdm.write(f"  {message}{separator}{_shown(name)}")
         return True
     except Exception as e:
         logger.exception(f"Failed to clear {name}")
-        print(_shown(f"  Failed to clear {name}: {e}"))
+        tqdm.write(_shown(f"  Failed to clear {name}: {e}"))
         return False
 
 
@@ -1373,7 +1406,7 @@ def _model_image(
     """
 
     if not max_megapixels:
-        return _original_image(source)
+        return _original_image(source, "use --max-pixels to send a scaled copy")
     try:
         return _scaled_image(source, max_megapixels)
     except _ImageTooLarge:
@@ -1381,14 +1414,26 @@ def _model_image(
     # Pillow raises errors outside OSError too, e.g. struct.error or zlib.error
     except Exception as error:  # noqa: BLE001 - any failure falls back to the original
         # e.g. a truncated JPEG: verify() doesn't decode JPEG pixels, but servers decode leniently
+        reason = f"could not prepare a scaled copy: {error}"
+        sent = _original_image(source, reason)  # checked before the warning: a refused original isn't sent
         # Shown, not only logged: the original still carries its metadata (e.g. GPS position) to the server
         _warn(f"Could not prepare a scaled copy of {name} ({error}); sending the original file with its metadata")
-        return _original_image(source)
+        return sent
 
 
-def _original_image(source: bytes) -> tuple[bytes, str]:
-    """The original bytes and their Pillow-detected MIME type (fallback image/jpeg)."""
+def _original_image(source: bytes, reason: str) -> tuple[bytes, str]:
+    """
+    The original bytes and their Pillow-detected MIME type (fallback image/jpeg).
 
+    Raises:
+        _ImageTooLarge: The original is over MAX_UNSCALED_BYTES (reason says why it would be sent).
+    """
+
+    if len(source) > MAX_UNSCALED_BYTES:
+        raise _ImageTooLarge(
+            f"Image too large to send unscaled ({len(source) / 2**20:.1f} MiB, max "
+            f"{MAX_UNSCALED_BYTES // 2**20} MiB; {reason})"
+        )
     return source, MIME_TYPES.get(get_image_format(source) or "", DEFAULT_MIME_TYPE)
 
 
@@ -2237,8 +2282,9 @@ def _record_finished(
         stopped_notified = True
     for future in done:
         pending.discard(future)
-        _record_result(stats, future, future_to_image[future])
-        progress.update()
+        # Cancelled images don't advance the bar: after a stop it shows how far the run got, not 100%
+        if _record_result(stats, future, future_to_image[future]):
+            progress.update()
     return stopped_notified
 
 
@@ -2250,16 +2296,22 @@ def _image_label(img_path: Path, root: Path | None) -> str:
     return img_path.name
 
 
-def _record_result(stats: _RunStats, future: Future, label: str) -> None:
-    """Adds one finished process_single_image() task (for the image named label) to the totals."""
+def _record_result(stats: _RunStats, future: Future, label: str) -> bool:
+    """
+    Adds one finished process_single_image() task (for the image named label) to the totals.
+    Returns False for a cancelled task.
+    """
 
     try:
-        stats.record(*future.result())
+        result = future.result()
     except Exception as e:  # one bad image must not abort the batch
         logger.exception(f"Unexpected error for {label}")
         tqdm.write(_shown(f"  [!] {label} -> Unexpected Error: {e}"))
         stats.failed += 1
         stats.failed_log.append((_shown(label), _shown(f"Unexpected Error: {e}")))
+        return True
+    stats.record(*result)
+    return result[0] != "CANCELLED"
 
 
 def _print_report(stats: _RunStats, total_seconds: float) -> None:
@@ -2292,6 +2344,7 @@ def clear_directory(
     directory: str,
     recursive: bool = False,
     max_workers: int = 1,
+    image_files: Mapping[Path, os.stat_result] | None = None,
 ) -> None:
     """
     Clears metadata (EXIF, XMP, IPTC) and comments from all supported images in a directory.
@@ -2300,14 +2353,14 @@ def clear_directory(
         directory: The root directory to scan for images.
         recursive: Whether to include subdirectories.
         max_workers: Number of concurrent worker threads (1 to 4).
+        image_files: The _find_images() result if already searched (main() searches before opening the log).
+
+    Raises:
+        OSError: The folder is missing or refused, like process_directory().
     """
 
-    base_path = Path(directory)
-    if not base_path.is_dir():
-        print(f"Error: The path '{directory}' is not a valid directory.")
-        return
-
-    image_files = _find_images(directory, recursive)
+    if image_files is None:
+        image_files = _find_images(directory, recursive)
     if not image_files:
         print(f"No valid images found in '{directory}'.")
         return
@@ -2338,6 +2391,7 @@ def process_directory(
     clear: bool = False,
     timeout: float = DEFAULT_TIMEOUT,
     max_megapixels: float = DEFAULT_MAX_MEGAPIXELS,
+    image_files: Mapping[Path, os.stat_result] | None = None,
 ) -> None:
     """
     Orchestrates the image tagging process (or clearing when clear=True) for a directory.
@@ -2356,6 +2410,7 @@ def process_directory(
         clear: If True, clears metadata and comments instead of tagging.
         timeout: Seconds to wait for each model reply before that image fails.
         max_megapixels: Pixel budget for the copy of each image sent to the model (0 sends the original).
+        image_files: The _find_images() result if already searched (main() searches before opening the log).
 
     Raises:
         _PromptError: When tagging, prompt.txt exists but can't be used.
@@ -2364,10 +2419,11 @@ def process_directory(
     """
 
     if clear:
-        clear_directory(directory, recursive, max_workers)
+        clear_directory(directory, recursive, max_workers, image_files)
         return
 
-    image_files = _find_images(directory, recursive)
+    if image_files is None:
+        image_files = _find_images(directory, recursive)
     if not image_files:
         print(f"No valid images found in '{directory}'.")
         return
@@ -2511,6 +2567,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {error}")
         return 1
 
+    # Also before the log: a refused folder (e.g. writable by others) leaves no log file behind, and the
+    # search that refuses it is the one the run uses, so the folder can't fail a later check instead
+    try:
+        image_files = _find_images(args.directory, args.recursive)
+    except OSError as e:
+        print(f"Error: {_shown(str(e))}")
+        return 1
+
     try:
         setup_logging(args.log)
     except OSError as e:
@@ -2528,6 +2592,7 @@ def main(argv: list[str] | None = None) -> int:
             clear=args.clear,
             timeout=args.timeout,
             max_megapixels=args.max_pixels,
+            image_files=image_files,
         )
     # The folder itself, e.g. _UnsafeImagePath or no permission to list it (per-image problems are reported per image)
     except OSError as e:
