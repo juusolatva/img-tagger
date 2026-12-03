@@ -351,6 +351,20 @@ class TestParseModelOutputEdgeCases:
         raw = " ".join(f"[{n}]" for n in range(100)) + ' ["photo", "sunset", "beach", "ocean", "sky", "clouds"]'
         assert parse_model_output(raw) == SIX
 
+    def test_json_tag_list_after_many_failing_string_lists(self):
+        # Well past the 32 attempts an earlier version allowed
+        raw = '["note" x ' * 900 + '["photo", "sunset", "beach", "ocean", "sky", "clouds"]'
+        assert parse_model_output(raw) == SIX
+
+    @pytest.mark.parametrize(
+        "raw",
+        ['["x", ' * 40_000, "".join('["' + 'x","' * 50 for _ in range(900)), ('["see [' + '"a", ' * 30) * 2000],
+    )
+    def test_adversarial_json_scans_stay_fast(self, raw):
+        start = time.monotonic()
+        parse_model_output(raw)
+        assert time.monotonic() - start < 5
+
     def test_many_unterminated_string_lists_do_not_take_long(self):
         start = time.monotonic()
         assert parse_model_output('["a ' * 50_000) is None

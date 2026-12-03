@@ -15,7 +15,6 @@ import contextlib
 import errno
 import importlib
 import io
-import itertools
 import json
 import logging
 import math
@@ -55,6 +54,7 @@ logger = logging.getLogger("img_tagger")
 # which would print bare warnings and tracebacks over the progress bar.
 logger.addHandler(logging.NullHandler())
 metadata_lock = threading.Lock()
+large_decode_lock = threading.Lock()
 
 PROCESSED_MARKER = "[PROCESSED BY AI]"
 DEFAULT_MIME_TYPE = "image/jpeg"
@@ -83,13 +83,19 @@ MAX_IMAGE_BYTES = 256 * 1024 * 1024
 # repair. Enough for 200 MP phone photos; it replaces Pillow's own limit (a warning over ~89 MP printed over
 # the progress bar, an error over ~179 MP), which applied even where nothing is decoded.
 MAX_DECODE_PIXELS = 250_000_000
+# Decodes above this many pixels take turns (large_decode_lock), so workers never hold several huge images
+LARGE_DECODE_PIXELS = 25_000_000
 Image.MAX_IMAGE_PIXELS = None
 MAX_LOGGED_REPLY_CHARS = 4000
 # A longer "tag" is a sentence (a refusal or an explanation), not a keyword
 MAX_TAG_LENGTH = 64
 MIN_TAGS = 6  # fewer tags in a reply fail the image
 MAX_TAGS = 12
-MAX_JSON_LIST_STARTS = 32  # embedded lists _json_lists() tries
+# Characters _json_lists() may scan per reply character: a failed attempt can scan far ahead, so
+# adversarial replies stop after linear work instead of quadratic, while realistic ones are scanned whole
+JSON_SCAN_BUDGET_FACTOR = 4
+# Failed attempts _json_lists() makes per reply: each error message costs a pass over the text before it
+MAX_JSON_FAILURES = 1000
 MODEL_JPEG_QUALITY = 90
 
 DEFAULT_PROMPT = (
@@ -892,11 +898,16 @@ class _ImageTooLarge(ValueError):
     """Decoding the image would exceed MAX_DECODE_PIXELS."""
 
 
-def _check_decode_size(img: Image.Image, frames: int, action: str) -> None:
-    """Refuse decoding frames x img.size pixels if that exceeds MAX_DECODE_PIXELS (checked before decoding)."""
-    if frames * img.width * img.height > MAX_DECODE_PIXELS:
+def _decode_slot(img: Image.Image, frames: int, action: str) -> contextlib.AbstractContextManager:
+    """
+    Checked before decoding frames x img.size pixels: refuses more than MAX_DECODE_PIXELS, and returns
+    large_decode_lock for more than LARGE_DECODE_PIXELS (one such decode at a time), else a no-op context.
+    """
+    pixels = frames * img.width * img.height
+    if pixels > MAX_DECODE_PIXELS:
         what = f"{frames} frames of {img.width}x{img.height}" if frames > 1 else f"{img.width}x{img.height}"
         raise _ImageTooLarge(f"Image too large to {action} ({what} pixels, max {MAX_DECODE_PIXELS // 10**6} MP)")
+    return large_decode_lock if pixels > LARGE_DECODE_PIXELS else contextlib.nullcontext()
 
 
 def _open_pillow(path: Path | str | bytes) -> Image.Image:
@@ -1068,24 +1079,24 @@ def _sanitize_with_pillow(src: Path | str | bytes, dst: BinaryIO, fmt: str | Non
     with _open_pillow(src) as img:
         fmt = fmt or img.format
         # Every frame is decoded and Pillow's writers keep them all: bound the total before decoding any
-        _check_decode_size(img, getattr(img, "n_frames", 1), "repair")
-        if not getattr(img, "is_animated", False):
-            img.save(dst, format=fmt, quality=95)
-            return
+        with _decode_slot(img, getattr(img, "n_frames", 1), "repair"):
+            if not getattr(img, "is_animated", False):
+                img.save(dst, format=fmt, quality=95)
+                return
 
-        durations = []
-        for frame in ImageSequence.Iterator(img):
-            frame.load()  # WebP only fills in the frame's duration once it's decoded
-            durations.append(frame.info.get("duration", 100))
-        img.seek(0)
-        img.save(
-            dst,
-            format=fmt,
-            quality=95,
-            save_all=True,
-            duration=durations,
-            loop=img.info.get("loop", 0),
-        )
+            durations = []
+            for frame in ImageSequence.Iterator(img):
+                frame.load()  # WebP only fills in the frame's duration once it's decoded
+                durations.append(frame.info.get("duration", 100))
+            img.seek(0)
+            img.save(
+                dst,
+                format=fmt,
+                quality=95,
+                save_all=True,
+                duration=durations,
+                loop=img.info.get("loop", 0),
+            )
 
 
 def _is_corrupt_metadata_error(error: RuntimeError) -> bool:
@@ -1391,9 +1402,22 @@ def _scaled_image(source: bytes, max_megapixels: float) -> tuple[bytes, str]:
             # Let libjpeg decode at a reduced scale (still at least the target size): much faster for big photos
             scale = math.sqrt(budget / (img.width * img.height))
             img.draft("RGB", (math.ceil(img.width * scale), math.ceil(img.height * scale)))
-        _check_decode_size(img, 1, "scale for the model")  # after draft(): the size libjpeg will decode
-        frame = ImageOps.exif_transpose(_reduced(img, budget))  # a copy of the first frame, upright
+        # After draft(): the size libjpeg will decode. Full-size copies exist only until the resize.
+        with _decode_slot(img, 1, "scale for the model"):
+            frame, alpha = _model_frame(img, budget)
 
+    output = io.BytesIO()
+    if lossless or alpha:
+        frame.save(output, format="PNG")
+        return output.getvalue(), MIME_TYPES["PNG"]
+    frame.save(output, format="JPEG", quality=MODEL_JPEG_QUALITY)
+    return output.getvalue(), MIME_TYPES["JPEG"]
+
+
+def _model_frame(img: Image.Image, budget: float) -> tuple[Image.Image, bool]:
+    """The first frame upright, as RGB or RGBA (with alpha: the bool), without info, within budget pixels."""
+
+    frame = ImageOps.exif_transpose(_reduced(img, budget))  # a copy of the first frame, upright
     if frame.mode in {"I;16", "I;16B", "I;16L"}:
         frame = frame.convert("I").point(lambda value: value / 256).convert("L")  # 16-bit PNG: keep the range
     # "transparency" covers palette images and RGB/grayscale PNGs with a transparent colour (tRNS)
@@ -1406,13 +1430,7 @@ def _scaled_image(source: bytes, max_megapixels: float) -> tuple[bytes, str]:
         scale = math.sqrt(budget / (frame.width * frame.height))
         size = (max(1, int(frame.width * scale)), max(1, int(frame.height * scale)))
         frame = frame.resize(size, Image.Resampling.LANCZOS)
-
-    output = io.BytesIO()
-    if lossless or alpha:
-        frame.save(output, format="PNG")
-        return output.getvalue(), MIME_TYPES["PNG"]
-    frame.save(output, format="JPEG", quality=MODEL_JPEG_QUALITY)
-    return output.getvalue(), MIME_TYPES["JPEG"]
+    return frame, alpha
 
 
 # Modes Image.reduce() averages correctly (palette indices can't be averaged; "1" and "I;16" are refused)
@@ -1563,7 +1581,11 @@ def _json_list(raw_output: str) -> list | None:
 
 
 def _json_lists(raw_output: str) -> Generator[list]:
-    """The whole reply if it is a JSON list, then the lists starting at its first MAX_JSON_LIST_STARTS "["."""
+    """
+    The whole reply if it is a JSON list, then the lists embedded in it that open with a string, also
+    inside a list ([["tag", ...]]): prose brackets such as "[1]" aren't tried. Stops once the attempts
+    have scanned JSON_SCAN_BUDGET_FACTOR times the reply's length, or after MAX_JSON_FAILURES failures.
+    """
 
     try:
         parsed = json.loads(raw_output)
@@ -1573,14 +1595,23 @@ def _json_lists(raw_output: str) -> Generator[list]:
         if isinstance(parsed, list):
             yield parsed
     decoder = json.JSONDecoder()
-    # Only lists that open with a string, also inside a list ([["tag", ...]]): prose brackets such as
-    # "[1]" aren't tried. Each attempt may scan to the end of the reply, so the attempts are capped.
-    starts = (match.start() for match in _JSON_STRING_LIST_START.finditer(raw_output))
-    for start in itertools.islice(starts, MAX_JSON_LIST_STARTS):
+    budget = JSON_SCAN_BUDGET_FACTOR * len(raw_output)
+    failures = 0
+    for match in _JSON_STRING_LIST_START.finditer(raw_output):
+        if budget <= 0 or failures >= MAX_JSON_FAILURES:
+            return
+        start = match.start()
         try:
-            candidate, _ = decoder.raw_decode(raw_output, start)
-        except (ValueError, RecursionError):
+            candidate, end = decoder.raw_decode(raw_output, start)
+        except json.JSONDecodeError as error:
+            budget -= error.pos - start + 1
+            failures += 1
             continue
+        except RecursionError:  # deep nesting: may have scanned the rest of the reply
+            budget -= len(raw_output) - start
+            failures += 1
+            continue
+        budget -= end - start
         if isinstance(candidate, list):
             yield candidate
 

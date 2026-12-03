@@ -551,3 +551,29 @@ class TestLargeImages:
         _, mime = img_tagger._model_image(path.read_bytes())
         assert reduce_calls == []
         assert mime == "image/png"
+
+    @pytest.mark.parametrize(("limit", "locked"), [(100, True), (10**9, False)])
+    def test_large_decodes_take_turns(self, tmp_path, monkeypatch, limit, locked):
+        # Only one worker at a time may hold a huge decoded image; ordinary ones stay concurrent
+        monkeypatch.setattr(img_tagger, "LARGE_DECODE_PIXELS", limit)
+        seen = []
+        real_model_frame = img_tagger._model_frame
+
+        def model_frame(*args):
+            seen.append(img_tagger.large_decode_lock.locked())
+            return real_model_frame(*args)
+
+        monkeypatch.setattr(img_tagger, "_model_frame", model_frame)
+        source = make_image(tmp_path / "a.png").read_bytes()
+        img_tagger._model_image(source)
+
+        real_save = Image.Image.save
+
+        def save(self, *args, **kwargs):
+            seen.append(img_tagger.large_decode_lock.locked())
+            return real_save(self, *args, **kwargs)
+
+        monkeypatch.setattr(Image.Image, "save", save)  # the repair decodes while saving
+        img_tagger._sanitize_with_pillow(source, io.BytesIO())
+        assert seen == [locked, locked]
+        assert not img_tagger.large_decode_lock.locked()
