@@ -22,7 +22,7 @@ img tagger uses no cloud service: images go only to the model server you choose.
 - Processes 1 to 4 images at a time
 - Copes with chatty model replies (JSON, bullet lists, "Here are the tags:" intros, reasoning from thinking models)
 - Writes through a temporary file in the same folder, so an interrupted run never leaves a half-written image
-- Press `Q` to stop early and still get a report
+- Press `Q` (or Ctrl+C) to stop early and still get a report
 - `--clear` strips the metadata back out
 - The prompt lives in an editable [`prompt.txt`](prompt.txt)
 
@@ -47,7 +47,7 @@ python -m pip install -r requirements.txt
 - If PowerShell says running scripts is disabled, run `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser` once, or use Command Prompt and `.venv\Scripts\activate.bat`.
 - Activate the virtual environment again in each new terminal. There's nothing else to install: you run `img_tagger.py` from the folder.
 
-The packages are `ollama` and `openai` (the two backends), `pillow` (image formats, the copy sent to the model), `pyexiv2` (EXIF/XMP, with exiv2 built in, so no exiftool needed) and `tqdm` (progress bar). Install all of them even if you only use one backend or `--clear`.
+The packages are `ollama` and `openai` (the two backends), `pillow` (image formats, the copy sent to the model), `pyexiv2` (EXIF/XMP, with exiv2 built in, so no exiftool needed) and `tqdm` (progress bar). `requirements.txt` installs all of them; a run imports only the backend it uses, and `--clear` needs neither.
 
 > The examples use `python`. On Linux and macOS outside a virtual environment, use `python3`.
 
@@ -100,7 +100,7 @@ python img_tagger.py path/to/images
 | Option | Default | Description |
 |---|---|---|
 | `directory` | (required) | The folder with your images. Quote paths with spaces on Windows. |
-| `-r`, `--recursive` | off | Include all subfolders. |
+| `-r`, `--recursive` | off | Include all subfolders. Images are then listed by their path below the folder (`2024/IMG_0001.jpg`). |
 | `--backend` | `ollama` | `ollama` or `lm-studio`. |
 | `--host` | `http://localhost:11434` (Ollama), `http://localhost:1234` (LM Studio) | Address of the model server. |
 | `--model` | `qwen3-vl:8b` | Model to use. With LM Studio, pass its id, e.g. `qwen/qwen3-vl-8b`. |
@@ -129,7 +129,7 @@ On Windows, write full paths (`"C:\Users\you\Pictures\memes"`): Command Prompt a
 
 - Files ending in `.jpg`, `.jpeg`, `.png`, `.webp` or `.gif` (any letter case, hidden files included). Other files are ignored.
 - img tagger goes by the image's real format, not its extension: a PNG named `.gif` is tagged as a PNG. Files that aren't valid images fail with `Unreadable image`, and images in other formats (BMP, MPO, ...) fail with `Unsupported file format`. Neither is sent to the model.
-- Files over 256 MiB fail without being read.
+- Files over 256 MiB fail without being read. Images over 250 megapixels fail when they'd have to be decoded (the copy for the model, or a repair). JPEGs are decoded at reduced size for the copy, so 200 MP phone photos work.
 - **Folder rules** (they stop other users from swapping files under img tagger):
   - Symlinked images and folders are refused; pass the real folder.
   - A `..` is allowed only at the start of the path (`../memes` works, `photos/../memes` doesn't).
@@ -138,8 +138,9 @@ On Windows, write full paths (`"C:\Users\you\Pictures\memes"`): Command Prompt a
 ### Exit codes
 
 - `0`: the run finished, even if some images failed (also after `Q` or when no images were found).
-- `1`: an `Error: ...` before any image, e.g. the folder is missing or refused, an option value is out of range, the log can't be opened, `prompt.txt` exists but is unreadable or empty, or the model server can't be reached or doesn't have the model.
+- `1`: an `Error: ...` before any image, e.g. the folder is missing or refused, an option value is out of range, the log can't be opened, `prompt.txt` exists but is unreadable or empty, the model server can't be reached or doesn't have the model, or its backend package isn't installed.
 - `2`: an invalid option (unknown `--backend`, a non-number for `--workers`, ...).
+- `130`: stopped with Ctrl+C (after the report, if images were being tagged).
 
 ## What gets written to your images
 
@@ -239,11 +240,12 @@ The log contains file paths and model replies, so check it before sharing. For s
 
 ## Stopping early
 
-Press `Q` (no Enter) while images are being tagged. Images in progress finish (or time out), queued images are cancelled without being counted, and the report is printed. The stop message appears when the next image finishes.
+Press `Q` (no Enter) while images are being tagged. Images in progress finish (or time out), queued images are cancelled without being counted, and the report is printed. The stop message appears within half a second.
 
 - Keys typed during a run go to the quit listener (on Linux and macOS they aren't echoed until the run ends).
 - `Q` isn't available with `--clear`. On Linux and macOS it also isn't available when input is empty (`</dev/null`), and with piped input a `q` in the input stops the run.
-- **Ctrl+C doesn't stop cleanly**: queued images keep going and you get a traceback with no report. Use `Q`. If you have to close the terminal, an image being written may leave a `tmpXXXX.tmp` file, which you can delete.
+- **Ctrl+C** stops like `Q` but exits with code 130, so a calling script sees the interruption. A second Ctrl+C stops without the report, though images in progress still finish first. If you have to close the terminal, an image being written may leave a `tmpXXXX.tmp` file, which you can delete.
+- A run started in the background (`python img_tagger.py photos &`) leaves the terminal alone, so `Q` works only after `fg`, and then needs Enter.
 
 ## Clearing tags
 
@@ -257,7 +259,7 @@ python img_tagger.py path/to/images --clear
 - Kept: the JPEG comment, PNG text chunks and DPI. A marker in a PNG text chunk still causes a skip afterwards; remove it with a metadata editor.
 - GIFs: every comment is removed; nothing else changes.
 - Invalid or unsupported files are left unchanged and reported as failed. Corrupted metadata is [repaired](#repairing-corrupted-metadata) by re-saving with Pillow.
-- No model server or `prompt.txt` is needed. `-r`, `--workers` and `--log` work as usual; there's no progress bar, report or `Q`. The exit code is 0 even if some files failed.
+- No model server or `prompt.txt` is needed. `-r`, `--workers` and `--log` work as usual; there's no progress bar or `Q`. It ends with a count of cleared and failed files. The exit code is 0 even if some files failed.
 
 ## Choosing a model and performance
 
@@ -300,7 +302,6 @@ python img_tagger.py path/to/images --clear
 - **MPO JPEGs** (several images in one file, from some cameras and phones) aren't supported.
 - **Windows USB sticks (FAT32/exFAT) and network folders are untested**. If something goes wrong there, every image may fail with a permissions or replace error, so try a few copies first.
 - **macOS** hasn't been tried.
-- **Ctrl+C** doesn't stop a run cleanly; use `Q`.
 
 ## Development
 
@@ -311,7 +312,7 @@ python -m pytest --cov      # with coverage, like CI
 ruff check . && ruff format --check .
 ```
 
-- [AGENTS.md](AGENTS.md): architecture, design rules, CI and maintenance notes (also imported by [CLAUDE.md](CLAUDE.md))
+- [AGENTS.md](AGENTS.md): architecture, design rules, CI and maintenance notes
 - [TESTING.md](TESTING.md): manual test checklist, including tagging-quality runs against real models
 - [SECURITY.md](SECURITY.md): how to report vulnerabilities, and the threat model
 

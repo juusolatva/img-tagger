@@ -58,6 +58,7 @@ Re-test when the Windows file-safety code changes (`_pin_windows_directory()`, `
 - [ ] EFS: an encrypted image in an encrypted folder is tagged; an encrypted image in a plain folder fails with `Encrypted (EFS) image would be replaced by an unencrypted file` (tests only fake the encryption flag)
 - [ ] OneDrive folder with Files On-Demand: note what happens to cloud-only and downloaded files
 - [ ] Real console: `Q` stops the run and prints the report (tests use a simulated console)
+- [ ] Real console: Ctrl+C stops like `Q`, prints the report and `Interrupted.` (exit code 130)
 - [ ] Real console: arrow keys, Page Up/Down and function keys don't stop the run
 
 ## 4. macOS
@@ -76,6 +77,7 @@ Re-test when the extended-attribute or quit-listener code changes.
 
 - [ ] SELinux (Fedora): an image moved in from `/tmp` is tagged, and `ls -Z` shows a sensible label afterwards (tests only fake the labels)
 - [ ] Real terminal: `Q` stops the run, and the terminal echoes typed keys again afterwards
+- [ ] `python3 img_tagger.py <dir> &` keeps running in the background (not `Stopped`); after `fg`, `q` + Enter stops it
 
 ## 6. Where the tags show up
 

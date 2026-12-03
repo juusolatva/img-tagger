@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from conftest import SAMPLE_TAGS, FakeOllamaClient, FakeOpenAIClient, make_gif, make_image
+from conftest import PROXY_VARIABLES, SAMPLE_TAGS, FakeOllamaClient, FakeOpenAIClient, make_gif, make_image
 
 import img_tagger
 
@@ -18,6 +18,8 @@ REPO = Path(__file__).resolve().parent.parent
 
 
 def run(script: str, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    # Without proxy variables, so requests to the local stub servers stay local
+    base = {name: value for name, value in os.environ.items() if name not in PROXY_VARIABLES}
     return subprocess.run(
         [sys.executable, str(REPO / script), *args],
         capture_output=True,
@@ -25,7 +27,7 @@ def run(script: str, *args: str, env: dict[str, str] | None = None) -> subproces
         stdin=subprocess.DEVNULL,
         check=False,
         timeout=60,
-        env={**os.environ, **env} if env else None,
+        env={**base, **(env or {})},
     )
 
 
@@ -70,6 +72,21 @@ def call_main(capsys, *args: str) -> tuple[int, str]:
 
 class TestMain:
     """Argument handling through main(); none of these reach setup_logging()."""
+
+    def test_missing_backend_package_is_reported(self, capsys, tmp_path, monkeypatch):
+        make_image(tmp_path / "a.png")
+        monkeypatch.setitem(sys.modules, "ollama", None)  # import ollama raises ImportError
+        code, out = call_main(capsys, str(tmp_path))
+        assert code == 1
+        assert "Error: The ollama backend needs the 'ollama' package" in out
+
+    def test_clear_needs_no_backend_package(self, capsys, tmp_path, monkeypatch):
+        make_image(tmp_path / "a.png")
+        monkeypatch.setitem(sys.modules, "ollama", None)
+        monkeypatch.setitem(sys.modules, "openai", None)
+        code, out = call_main(capsys, str(tmp_path), "--clear")
+        assert code == 0
+        assert "Cleared metadata" in out
 
     def test_missing_directory(self, capsys, tmp_path):
         code, out = call_main(capsys, str(tmp_path / "nope"))
@@ -201,7 +218,8 @@ class TestImgTaggerCli:
     def test_unreachable_server_stops_before_any_image(self, tmp_path):
         image = make_image(tmp_path / "a.png")
         log = tmp_path / "run.log"
-        result = run("img_tagger.py", str(tmp_path), "--host", self.DEAD_HOST, "--log", str(log))
+        # A short timeout: under WSL2 mirrored networking the connect isn't refused but times out
+        result = run("img_tagger.py", str(tmp_path), "--host", self.DEAD_HOST, "--timeout", "0.5", "--log", str(log))
         assert result.returncode == 1
         assert f"Error: Could not reach the Ollama server at {self.DEAD_HOST}" in result.stdout
         assert "Processing images" not in result.stdout + result.stderr

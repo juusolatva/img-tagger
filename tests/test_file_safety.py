@@ -840,9 +840,9 @@ class TestSizeLimits:
 
     def test_huge_animation_is_not_decoded_for_repair(self, tmp_path, monkeypatch):
         path = make_animated(tmp_path / "anim.webp")
-        monkeypatch.setattr(img_tagger, "MAX_ANIMATION_PIXELS", 10)
+        monkeypatch.setattr(img_tagger, "MAX_DECODE_PIXELS", 10)
         source, output = path.read_bytes(), io.BytesIO()
-        with pytest.raises(ValueError, match="Animation too large to repair"):
+        with pytest.raises(ValueError, match="too large to repair"):
             img_tagger._sanitize_with_pillow(source, output)
         assert output.getvalue() == b""  # refused before anything was decoded or written
 
@@ -884,3 +884,22 @@ class TestEfsEncryptedImages:
         assert img_tagger._efs_encrypted(SimpleNamespace(st_file_attributes=0x4020))
         assert not img_tagger._efs_encrypted(SimpleNamespace(st_file_attributes=0x20))
         assert not img_tagger._efs_encrypted(SimpleNamespace())  # POSIX stat has no attributes
+
+
+def test_temporary_is_synced_before_it_replaces_the_image(tmp_path, monkeypatch):
+    # A crash right after the rename must not leave an empty file in place of the image
+    events = []
+    real_fsync, real_replace = os.fsync, img_tagger.robust_replace
+
+    def fsync(fd):
+        events.append("fsync")
+        real_fsync(fd)
+
+    def replace(*args, **kwargs):
+        events.append("replace")
+        real_replace(*args, **kwargs)
+
+    monkeypatch.setattr(img_tagger.os, "fsync", fsync)
+    monkeypatch.setattr(img_tagger, "robust_replace", replace)
+    img_tagger.clear_tags(make_image(tmp_path / "a.png"))
+    assert events == ["fsync", "replace"]

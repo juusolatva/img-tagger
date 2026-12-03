@@ -4,6 +4,7 @@ import base64
 import io
 import struct
 import threading
+import warnings
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -11,7 +12,15 @@ import conftest
 import ollama
 import openai
 import pytest
-from conftest import FakeOllamaClient, FakeOpenAIClient, _Obj, make_animated, make_gif, make_image
+from conftest import (
+    PROXY_VARIABLES,
+    FakeOllamaClient,
+    FakeOpenAIClient,
+    _Obj,
+    make_animated,
+    make_gif,
+    make_image,
+)
 from PIL import Image, ImageCms
 
 import img_tagger
@@ -245,7 +254,7 @@ class _RedirectingServer(BaseHTTPRequestHandler):
 @pytest.fixture
 def redirecting_server(monkeypatch):
     """(URL, recorded requests) of a local server that redirects every request."""
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+    for name in PROXY_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     requests = []
     handler = type("Handler", (_RedirectingServer,), {"requests": requests})
@@ -338,6 +347,15 @@ class TestModelImageAnyPillowError:
 
         monkeypatch.setattr(img_tagger, "_scaled_image", broken)
         assert img_tagger._model_image(source) == (source, "image/png")
+
+    def test_fallback_to_the_original_is_shown(self, tmp_path, monkeypatch, capsys):
+        # The original carries its metadata (e.g. GPS) to the server, so the user must see it
+        def broken(*args):
+            raise OSError("truncated")
+
+        monkeypatch.setattr(img_tagger, "_scaled_image", broken)
+        img_tagger.get_tags_ollama(FakeOllamaClient(), "m", make_image(tmp_path / "a.png"), "p")
+        assert "Warning: Could not prepare a scaled copy of a.png" in capsys.readouterr().out
 
 
 class TestSnapshotArgument:
@@ -470,3 +488,34 @@ class TestCheckServer:
         make_image(tmp_path / "a.png")
         assert img_tagger.main([str(tmp_path), "--clear"]) == 0
         assert FakeOllamaClient.instances == []
+
+
+class TestLargeImages:
+    def test_no_pillow_bomb_warning_where_nothing_is_decoded(self, tmp_path):
+        # 90 MP is over Pillow's own warning limit; a raw warning would be printed over the progress bar
+        path = tmp_path / "big.png"
+        Image.new("1", (10_000, 9_000)).save(path)
+        data = path.read_bytes()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert img_tagger.get_image_format(data) == "PNG"
+            assert not img_tagger.is_already_processed(path, "PNG", data)
+
+    def test_large_jpeg_is_scaled_with_a_reduced_decode(self, tmp_path, monkeypatch):
+        # 6 MP is over the (lowered) limit, but libjpeg decodes it at half size for a 1 MP copy
+        monkeypatch.setattr(img_tagger, "MAX_DECODE_PIXELS", 2_000_000)
+        path = tmp_path / "big.jpg"
+        Image.new("RGB", (3000, 2000), "red").save(path)
+        sent, mime = img_tagger._model_image(path.read_bytes())
+        assert mime == "image/jpeg"
+        with Image.open(io.BytesIO(sent)) as img:
+            assert img.width * img.height <= 1_000_000
+
+    def test_image_over_the_limit_fails_with_a_clear_reason(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(img_tagger, "MAX_DECODE_PIXELS", 100)
+        path = make_image(tmp_path / "a.png")
+        client = FakeOllamaClient()
+        status, _, message, _ = img_tagger.process_single_image(path, client, "ollama", "m", "p", threading.Event())
+        assert status == "FAILED"
+        assert message.startswith("Image too large to scale for the model")
+        assert client.calls == []  # not sent as the original instead

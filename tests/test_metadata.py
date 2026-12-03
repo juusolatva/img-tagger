@@ -552,3 +552,36 @@ class TestRobustReplace:
         assert len(sleeps) == 9  # no pointless wait after the last attempt
         assert f"Failed to replace {tmp_path / 'b'} with {tmp_path / 'a'}" in str(error.value)
         assert isinstance(error.value.__cause__, PermissionError)
+
+
+@pytest.mark.parametrize("edit", ["tag", "clear"])
+def test_temporary_is_written_once_outside_the_metadata_lock(tmp_path, monkeypatch, edit):
+    # Disk writes under metadata_lock would serialize every worker on slow drives
+    writes = []
+    real_temp_file_object = img_tagger._temp_file_object
+
+    class Recording:
+        def __init__(self, file):
+            self._file = file
+
+        def write(self, data):
+            writes.append(img_tagger.metadata_lock.locked())
+            return self._file.write(data)
+
+        def __getattr__(self, name):
+            return getattr(self._file, name)
+
+        def __enter__(self):
+            self._file.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._file.__exit__(*exc)
+
+    monkeypatch.setattr(img_tagger, "_temp_file_object", lambda *args: Recording(real_temp_file_object(*args)))
+    path = make_image(tmp_path / "a.jpg")
+    if edit == "tag":
+        img_tagger.tag_image(str(path), SAMPLE_TAGS)
+    else:
+        img_tagger.clear_tags(path)
+    assert writes == [False]
