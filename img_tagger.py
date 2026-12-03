@@ -13,6 +13,7 @@ import argparse
 import base64
 import contextlib
 import errno
+import importlib
 import io
 import json
 import logging
@@ -27,15 +28,13 @@ import struct
 import sys
 import threading
 import time
-from collections.abc import Callable, Generator
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable, Generator, Mapping
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
 import pyexiv2
-from ollama import Client as OllamaClient
-from openai import DefaultHttpxClient, Omit, OpenAI
 from PIL import Image, ImageOps, ImageSequence
 from tqdm import tqdm
 
@@ -55,6 +54,7 @@ logger = logging.getLogger("img_tagger")
 # which would print bare warnings and tracebacks over the progress bar.
 logger.addHandler(logging.NullHandler())
 metadata_lock = threading.Lock()
+large_decode_lock = threading.Lock()
 
 PROCESSED_MARKER = "[PROCESSED BY AI]"
 DEFAULT_MIME_TYPE = "image/jpeg"
@@ -79,11 +79,23 @@ DEFAULT_HOSTS = {"ollama": "http://localhost:11434", "lm-studio": "http://localh
 DEFAULT_MAX_MEGAPIXELS = 1.0
 # Larger files are refused before they are read into memory (each worker holds a few copies of an image)
 MAX_IMAGE_BYTES = 256 * 1024 * 1024
-# Frames x width x height an animated WebP/APNG may have for the Pillow metadata repair, which decodes them all
-MAX_ANIMATION_PIXELS = 250_000_000
+# Pixels (frames x width x height) Pillow may decode for one image: the copy for the model and the metadata
+# repair. Enough for 200 MP phone photos; it replaces Pillow's own limit (a warning over ~89 MP printed over
+# the progress bar, an error over ~179 MP), which applied even where nothing is decoded.
+MAX_DECODE_PIXELS = 250_000_000
+# Decodes above this many pixels take turns (large_decode_lock), so workers never hold several huge images
+LARGE_DECODE_PIXELS = 25_000_000
+Image.MAX_IMAGE_PIXELS = None
 MAX_LOGGED_REPLY_CHARS = 4000
 # A longer "tag" is a sentence (a refusal or an explanation), not a keyword
 MAX_TAG_LENGTH = 64
+MIN_TAGS = 6  # fewer tags in a reply fail the image
+MAX_TAGS = 12
+# Characters _json_lists() may scan per reply character: a failed attempt can scan far ahead, so
+# adversarial replies stop after linear work instead of quadratic, while realistic ones are scanned whole
+JSON_SCAN_BUDGET_FACTOR = 4
+# Failed attempts _json_lists() makes per reply: each error message costs a pass over the text before it
+MAX_JSON_FAILURES = 1000
 MODEL_JPEG_QUALITY = 90
 
 DEFAULT_PROMPT = (
@@ -292,11 +304,24 @@ def _cbreak_stdin() -> Generator[None]:
 
     fd = sys.stdin.fileno()
     old_settings = termios.tcgetattr(fd)
+    # A background job (`img_tagger.py dir &`) that changes terminal settings is stopped by SIGTTOU
+    if _in_background(fd):
+        raise OSError("running as a background job")
     try:
         tty.setcbreak(fd)
         yield
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        if not _in_background(fd):  # moved to the background meanwhile (Ctrl+Z, bg): the shell restores it
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+
+
+def _in_background(fd: int) -> bool:
+    """Tells whether fd is a terminal that belongs to another (foreground) process group than this one."""
+
+    try:
+        return os.tcgetpgrp(fd) != os.getpgrp()
+    except (OSError, AttributeError):  # not a terminal, or not POSIX
+        return False
 
 
 def _wait_for_quit_posix(stop_event: threading.Event, idle_sleep: float = 0.0) -> None:
@@ -315,6 +340,10 @@ def _wait_for_quit_posix(stop_event: threading.Event, idle_sleep: float = 0.0) -
 
     fd = sys.stdin.fileno()
     while not stop_event.is_set():
+        # Reading the terminal from the background would stop the whole process (SIGTTIN)
+        if _in_background(fd):
+            time.sleep(0.1)
+            continue
         # select waits up to 0.1 seconds for input
         if select.select([fd], [], [], 0.1)[0]:
             data = os.read(fd, 1024)
@@ -470,21 +499,20 @@ def _pin_windows_directory(path: Path) -> int:
     through the "bypass traverse checking" privilege) can't be pinned, so it is refused: it could
     be renamed and replaced by a junction between later opens (audit finding 5).
     """
-    for access in (_Win.FILE_TRAVERSE, _Win.FILE_LIST_DIRECTORY):
+
+    def open_with(access: int) -> int:
+        flags = _Win.FLAG_BACKUP_SEMANTICS
+        return _win_open(path, access | _Win.FILE_READ_ATTRIBUTES, _Win.SHARE_READ_WRITE, _Win.OPEN_EXISTING, flags)
+
+    try:
+        fd = open_with(_Win.FILE_TRAVERSE)
+    except PermissionError:
         try:
-            fd = _win_open(
-                path,
-                access | _Win.FILE_READ_ATTRIBUTES,
-                _Win.SHARE_READ_WRITE,
-                _Win.OPEN_EXISTING,
-                _Win.FLAG_BACKUP_SEMANTICS,
-            )
-            break
+            fd = open_with(_Win.FILE_LIST_DIRECTORY)
         except PermissionError as error:
-            if access == _Win.FILE_LIST_DIRECTORY:
-                raise _UnsafeImagePath(
-                    f"Image folder grants neither traverse nor list access, so it can't be held open: {path}"
-                ) from error
+            raise _UnsafeImagePath(
+                f"Image folder grants neither traverse nor list access, so it can't be held open: {path}"
+            ) from error
     try:
         info = os.fstat(fd)
         if info.st_file_attributes & _Win.ATTRIBUTE_REPARSE_POINT or not stat.S_ISDIR(info.st_mode):
@@ -674,8 +702,8 @@ def _image_parent(path: Path) -> Generator[tuple[Path, int | None]]:
     path = path.absolute()
     if os.name == "nt":
         with contextlib.ExitStack() as stack:
-            for part in (*reversed(path.parent.parents), path.parent):
-                stack.callback(os.close, _pin_windows_directory(part))
+            for ancestor in (*reversed(path.parent.parents), path.parent):
+                stack.callback(os.close, _pin_windows_directory(ancestor))
             yield path, None
         return
     # O_PATH preserves access through execute-only ancestors without requiring directory listing rights.
@@ -866,6 +894,22 @@ def _same_version(current: os.stat_result, expected: os.stat_result) -> bool:
     )
 
 
+class _ImageTooLarge(ValueError):
+    """Decoding the image would exceed MAX_DECODE_PIXELS."""
+
+
+def _decode_slot(img: Image.Image, frames: int, action: str) -> contextlib.AbstractContextManager:
+    """
+    Checked before decoding frames x img.size pixels: refuses more than MAX_DECODE_PIXELS, and returns
+    large_decode_lock for more than LARGE_DECODE_PIXELS (one such decode at a time), else a no-op context.
+    """
+    pixels = frames * img.width * img.height
+    if pixels > MAX_DECODE_PIXELS:
+        what = f"{frames} frames of {img.width}x{img.height}" if frames > 1 else f"{img.width}x{img.height}"
+        raise _ImageTooLarge(f"Image too large to {action} ({what} pixels, max {MAX_DECODE_PIXELS // 10**6} MP)")
+    return large_decode_lock if pixels > LARGE_DECODE_PIXELS else contextlib.nullcontext()
+
+
 def _open_pillow(path: Path | str | bytes) -> Image.Image:
     """Open Pillow on a private byte snapshot, never an attacker-replaceable pathname."""
     data = path if isinstance(path, bytes) else _read_image_bytes(path)
@@ -910,6 +954,9 @@ def _image_edit(
                     yield data, output
                     output.flush()
                     _apply_permissions(output, original, attributes, path.name)
+                    # Data and restored permissions on disk before the rename: a crash must not leave an
+                    # empty file, or one with the temporary's permissions, in place of the image
+                    os.fsync(output.fileno())
                     _check_replacement(temporary, parent_fd, temp_stat)
                     # Unchanged, not just the same file: an edit by another program meanwhile must not be overwritten
                     _check_replacement(path, parent_fd, original, _same_version)
@@ -977,10 +1024,9 @@ def get_image_format(img_path: Path | bytes) -> str | None:
     try:
         data = img_path if isinstance(img_path, bytes) else _read_image_bytes(img_path)
         with _open_pillow(data) as img:
+            fmt = img.format  # set by open(); verify() leaves the image unusable afterwards
             img.verify()
-        # Re-open because verify() closes/clears the file handle in some versions
-        with _open_pillow(data) as img:
-            return img.format
+        return fmt
     except Exception as error:  # noqa: BLE001 - Pillow raises arbitrary errors on malformed files
         label = "image data" if isinstance(img_path, bytes) else Path(img_path).name
         logger.debug(f"Could not identify {label} as an image: {error!r}")
@@ -1019,7 +1065,7 @@ def robust_replace(src: Path, dst: Path, *, parent_fd: int | None = None, source
     raise OSError(f"Failed to replace {dst} with {src} after retries: {last_error}") from last_error
 
 
-def _sanitize_with_pillow(src, dst, fmt=None) -> None:
+def _sanitize_with_pillow(src: Path | str | bytes, dst: BinaryIO, fmt: str | None = None) -> None:
     """
     Re-saves an image with Pillow to strip broken metadata headers, keeping every
     frame, per-frame duration and loop count of animated images (WebP, APNG).
@@ -1032,28 +1078,25 @@ def _sanitize_with_pillow(src, dst, fmt=None) -> None:
 
     with _open_pillow(src) as img:
         fmt = fmt or img.format
-        if not getattr(img, "is_animated", False):
-            img.save(dst, format=fmt, quality=95)
-            return
         # Every frame is decoded and Pillow's writers keep them all: bound the total before decoding any
-        if img.n_frames * img.width * img.height > MAX_ANIMATION_PIXELS:
-            raise ValueError(
-                f"Animation too large to repair ({img.n_frames} frames of {img.width}x{img.height} pixels)"
-            )
+        with _decode_slot(img, getattr(img, "n_frames", 1), "repair"):
+            if not getattr(img, "is_animated", False):
+                img.save(dst, format=fmt, quality=95)
+                return
 
-        durations = []
-        for frame in ImageSequence.Iterator(img):
-            frame.load()  # WebP only fills in the frame's duration once it's decoded
-            durations.append(frame.info.get("duration", 100))
-        img.seek(0)
-        img.save(
-            dst,
-            format=fmt,
-            quality=95,
-            save_all=True,
-            duration=durations,
-            loop=img.info.get("loop", 0),
-        )
+            durations = []
+            for frame in ImageSequence.Iterator(img):
+                frame.load()  # WebP only fills in the frame's duration once it's decoded
+                durations.append(frame.info.get("duration", 100))
+            img.seek(0)
+            img.save(
+                dst,
+                format=fmt,
+                quality=95,
+                save_all=True,
+                duration=durations,
+                loop=img.info.get("loop", 0),
+            )
 
 
 def _is_corrupt_metadata_error(error: RuntimeError) -> bool:
@@ -1062,28 +1105,27 @@ def _is_corrupt_metadata_error(error: RuntimeError) -> bool:
     return "IFD" in str(error).upper() or "corrupt" in str(error).lower()
 
 
-def _modify_with_pyexiv2(output: BinaryIO, edit: Callable[[Any], None]) -> None:
+def _pyexiv2_edited(data: bytes, edit: Callable[[Any], None]) -> bytes:
     """
-    Applies edit() to a file's metadata with pyexiv2 and saves the result in place.
+    The image bytes with edit() applied to their metadata by pyexiv2.
 
-    pyexiv2 gets the file's bytes rather than its path: on Windows it can't open paths
-    with non-ASCII characters, in the file name or in any folder above it.
+    pyexiv2 gets bytes rather than a path: on Windows it can't open paths with non-ASCII
+    characters, in the file name or in any folder above it. Holds metadata_lock (pyexiv2
+    isn't thread-safe) only for the pyexiv2 calls, so callers write the result outside it.
 
     Args:
-        output: The retained temporary file object.
+        data: The image bytes.
         edit: Called with the open pyexiv2.ImageData to modify its metadata.
     """
 
-    output.seek(0)
-    with pyexiv2.ImageData(output.read()) as img:
+    with metadata_lock, pyexiv2.ImageData(data) as img:
         edit(img)
-        data = img.get_bytes()
-    output.seek(0)
-    output.write(data)
-    output.truncate()
+        return img.get_bytes()
 
 
-def write_metadata(image_path: str, tags_list: list[str], expected: os.stat_result | None = None) -> None:
+def write_metadata(
+    image_path: str, tags_list: list[str], expected: os.stat_result | None = None, label: str | None = None
+) -> None:
     """
     Writes tags to image metadata (JPEG, WebP, PNG) using pyexiv2.
 
@@ -1095,6 +1137,7 @@ def write_metadata(image_path: str, tags_list: list[str], expected: os.stat_resu
         image_path: The path to the target image file.
         tags_list: A list of strings representing the tags to embed.
         expected: The stat of the snapshot the tags describe; a file changed since then is refused.
+        label: How warnings name the image (default its file name).
     """
 
     marker = PROCESSED_MARKER
@@ -1110,28 +1153,21 @@ def write_metadata(image_path: str, tags_list: list[str], expected: os.stat_resu
         )
 
     with _image_edit(image_path, expected) as (source, output):
-        output.write(source)
         try:
-            # Primary attempt using pyexiv2 (separated into EXIF and XMP)
-            with metadata_lock:
-                _modify_with_pyexiv2(output, write_tags)
-            return
+            tagged = _pyexiv2_edited(source, write_tags)
         except RuntimeError as e:
             # Auto-healing fallback for corrupted EXIF data (IFD buffer errors); other pyexiv2 errors propagate
             if not _is_corrupt_metadata_error(e):
                 raise
             _warn(
-                f"Corrupted metadata in {Path(image_path).name} ({e}); "
+                f"Corrupted metadata in {label or Path(image_path).name} ({e}); "
                 "re-saving it with Pillow before tagging (JPEG/WebP are re-encoded)"
             )
-        # Re-save the guarded source snapshot into the retained output handle. Pillow runs outside the
-        # lock (like _clear_standard()), so other workers' pyexiv2 calls aren't held up by the re-encode.
-        output.seek(0)
-        output.truncate()
-        _sanitize_with_pillow(source, output)
-        # Retry pyexiv2 on the newly cleaned temporary file
-        with metadata_lock:
-            _modify_with_pyexiv2(output, write_tags)
+            # Pillow runs outside the lock, so other workers' pyexiv2 calls aren't held up by the re-encode
+            repaired = io.BytesIO()
+            _sanitize_with_pillow(source, repaired)
+            tagged = _pyexiv2_edited(repaired.getvalue(), write_tags)  # a second failure propagates
+        output.write(tagged)
 
 
 def write_gif_tags(image_path: str, tags_list: list[str], expected: os.stat_result | None = None) -> None:
@@ -1208,7 +1244,11 @@ def _gif_byte(data: bytes, position: int) -> int:
 
 
 def tag_image(
-    image_path: str, tags_list: list[str], fmt: str | None = None, expected: os.stat_result | None = None
+    image_path: str,
+    tags_list: list[str],
+    fmt: str | None = None,
+    expected: os.stat_result | None = None,
+    label: str | None = None,
 ) -> None:
     """
     Embeds a list of tags into an image's metadata.
@@ -1222,6 +1262,7 @@ def tag_image(
         fmt: The image format (e.g., 'JPEG'). If None, it will be determined from the file.
         expected: The stat of the snapshot the tags describe (_read_image_snapshot()); if the file
             was replaced or modified since then, tagging fails instead of mislabeling the new content.
+        label: How warnings name the image (default its file name).
     """
 
     img_path = Path(image_path)
@@ -1233,7 +1274,7 @@ def tag_image(
 
     try:
         if fmt in PYEXIV2_FORMATS:
-            write_metadata(image_path, tags_list, expected)
+            write_metadata(image_path, tags_list, expected, label)
         elif fmt == "GIF":
             write_gif_tags(image_path, tags_list, expected)
         else:
@@ -1253,21 +1294,20 @@ def _clear_all(img: Any) -> None:
     img.clear_iptc()
 
 
-def _clear_standard(source: bytes, output: BinaryIO, fmt: str | None = None) -> str:
+def _clear_standard(source: bytes, output: BinaryIO, fmt: str | None = None, name: str = "image") -> str:
     """Clear a snapshot through pyexiv2, or sanitize corrupt metadata with Pillow."""
-    output.write(source)
     try:
-        with metadata_lock:
-            _modify_with_pyexiv2(output, _clear_all)
-        return "Cleared metadata (pyexiv2)"
+        cleared = _pyexiv2_edited(source, _clear_all)
     except RuntimeError as error:
         if not _is_corrupt_metadata_error(error):
             raise
-        logger.warning(f"Corrupted metadata ({error}); repairing image snapshot before clearing")
-        output.seek(0)
-        output.truncate()
+        _warn(
+            f"Corrupted metadata in {name} ({error}); re-saving it with Pillow to clear it (JPEG/WebP are re-encoded)"
+        )
         _sanitize_with_pillow(source, output, fmt)
         return "Repaired and cleared (Pillow)"
+    output.write(cleared)
+    return "Cleared metadata (pyexiv2)"
 
 
 def _clear_gif(source: bytes, output: BinaryIO) -> str:
@@ -1276,7 +1316,7 @@ def _clear_gif(source: bytes, output: BinaryIO) -> str:
     return "Cleared GIF comment"
 
 
-def clear_tags(image_path: Path | str, found: os.stat_result | None = None) -> None:
+def clear_tags(image_path: Path | str, found: os.stat_result | None = None, label: str | None = None) -> bool:
     """
     Removes all metadata (EXIF, XMP, IPTC) from standard images and clears
     comments from GIFs to reset images for testing purposes.
@@ -1286,11 +1326,16 @@ def clear_tags(image_path: Path | str, found: os.stat_result | None = None) -> N
     Args:
         image_path: The path to the image file.
         found: The file's lstat from _find_images(); a different file at the path is refused.
+        label: How the image is named in the output and the log (default its file name).
+
+    Returns:
+        False if the image could not be cleared.
     """
 
     p = Path(image_path)
+    name = label or p.name
     if p.suffix.lower() not in IMAGE_EXTENSIONS:
-        return
+        return True
     try:
         # Validated on a snapshot first, so an unusable file gets no temporary; the edit then
         # refuses a file that changed since (like tagging)
@@ -1300,16 +1345,20 @@ def clear_tags(image_path: Path | str, found: os.stat_result | None = None) -> N
         if not gif and fmt not in PYEXIV2_FORMATS:
             raise ValueError(f"Unsupported file format: {fmt}" if fmt else "Unreadable image")
         with _image_edit(p, snapshot) as (source, output):
-            message = _clear_gif(source, output) if gif else _clear_standard(source, output, fmt)
-        separator = ": " if fmt == "GIF" else " for: "
-        logger.info(f"{message}{separator}{p.name}")
-        print(f"  {message}{separator}{_shown(p.name)}")
+            message = _clear_gif(source, output) if gif else _clear_standard(source, output, fmt, name)
+        separator = ": " if gif else " for: "
+        logger.info(f"{message}{separator}{name}")
+        print(f"  {message}{separator}{_shown(name)}")
+        return True
     except Exception as e:
-        logger.exception(f"Failed to clear {p.name}")
-        print(_shown(f"  Failed to clear {p.name}: {e}"))
+        logger.exception(f"Failed to clear {name}")
+        print(_shown(f"  Failed to clear {name}: {e}"))
+        return False
 
 
-def _model_image(source: bytes, max_megapixels: float = DEFAULT_MAX_MEGAPIXELS) -> tuple[bytes, str]:
+def _model_image(
+    source: bytes, max_megapixels: float = DEFAULT_MAX_MEGAPIXELS, name: str = "image"
+) -> tuple[bytes, str]:
     """
     Prepares the copy of an image that is sent to the model; the file itself is never changed.
 
@@ -1327,10 +1376,13 @@ def _model_image(source: bytes, max_megapixels: float = DEFAULT_MAX_MEGAPIXELS) 
         return _original_image(source)
     try:
         return _scaled_image(source, max_megapixels)
+    except _ImageTooLarge:
+        raise  # the server would have to decode the original at full size: fail the image instead
     # Pillow raises errors outside OSError too, e.g. struct.error or zlib.error
     except Exception as error:  # noqa: BLE001 - any failure falls back to the original
         # e.g. a truncated JPEG: verify() doesn't decode JPEG pixels, but servers decode leniently
-        logger.warning(f"Could not prepare a scaled copy ({error}); sending the original file instead")
+        # Shown, not only logged: the original still carries its metadata (e.g. GPS position) to the server
+        _warn(f"Could not prepare a scaled copy of {name} ({error}); sending the original file with its metadata")
         return _original_image(source)
 
 
@@ -1350,8 +1402,22 @@ def _scaled_image(source: bytes, max_megapixels: float) -> tuple[bytes, str]:
             # Let libjpeg decode at a reduced scale (still at least the target size): much faster for big photos
             scale = math.sqrt(budget / (img.width * img.height))
             img.draft("RGB", (math.ceil(img.width * scale), math.ceil(img.height * scale)))
-        frame = ImageOps.exif_transpose(img)  # a copy of the first frame, upright
+        # After draft(): the size libjpeg will decode. Full-size copies exist only until the resize.
+        with _decode_slot(img, 1, "scale for the model"):
+            frame, alpha = _model_frame(img, budget)
 
+    output = io.BytesIO()
+    if lossless or alpha:
+        frame.save(output, format="PNG")
+        return output.getvalue(), MIME_TYPES["PNG"]
+    frame.save(output, format="JPEG", quality=MODEL_JPEG_QUALITY)
+    return output.getvalue(), MIME_TYPES["JPEG"]
+
+
+def _model_frame(img: Image.Image, budget: float) -> tuple[Image.Image, bool]:
+    """The first frame upright, as RGB or RGBA (with alpha: the bool), without info, within budget pixels."""
+
+    frame = ImageOps.exif_transpose(_reduced(img, budget))  # a copy of the first frame, upright
     if frame.mode in {"I;16", "I;16B", "I;16L"}:
         frame = frame.convert("I").point(lambda value: value / 256).convert("L")  # 16-bit PNG: keep the range
     # "transparency" covers palette images and RGB/grayscale PNGs with a transparent colour (tRNS)
@@ -1364,13 +1430,26 @@ def _scaled_image(source: bytes, max_megapixels: float) -> tuple[bytes, str]:
         scale = math.sqrt(budget / (frame.width * frame.height))
         size = (max(1, int(frame.width * scale)), max(1, int(frame.height * scale)))
         frame = frame.resize(size, Image.Resampling.LANCZOS)
+    return frame, alpha
 
-    output = io.BytesIO()
-    if lossless or alpha:
-        frame.save(output, format="PNG")
-        return output.getvalue(), MIME_TYPES["PNG"]
-    frame.save(output, format="JPEG", quality=MODEL_JPEG_QUALITY)
-    return output.getvalue(), MIME_TYPES["JPEG"]
+
+# Modes Image.reduce() averages correctly (palette indices can't be averaged; "1" and "I;16" are refused)
+REDUCIBLE_MODES = frozenset({"L", "LA", "RGB", "RGBA", "I", "F", "CMYK", "YCbCr"})
+
+
+def _reduced(img: Image.Image, budget: float) -> Image.Image:
+    """
+    The decoded first frame shrunk by the largest whole factor that keeps it at least budget pixels,
+    before _scaled_image() copies it: a big image is then held at full size once, not three times
+    (decode, upright copy, mode conversion), which matters with several workers.
+    """
+
+    factor = math.isqrt(int(img.width * img.height // budget))
+    if factor < 2 or img.mode not in REDUCIBLE_MODES:
+        return img
+    reduced = img.reduce(factor)
+    reduced.info = dict(img.info)  # the EXIF orientation, for exif_transpose()
+    return reduced
 
 
 def get_tags_ollama(
@@ -1381,6 +1460,7 @@ def get_tags_ollama(
     max_megapixels: float = DEFAULT_MAX_MEGAPIXELS,
     *,
     data: bytes | None = None,
+    label: str | None = None,
 ) -> str:
     """
     Sends an image and prompt to an Ollama server for tag generation.
@@ -1392,13 +1472,16 @@ def get_tags_ollama(
         prompt: The prompt instructions for generating tags.
         max_megapixels: Pixel budget for the copy sent (see _model_image(); 0 sends the original).
         data: An already read snapshot of the image (_read_image_snapshot()); read from img_path if None.
+        label: How warnings name the image (default its file name).
 
     Returns:
         A string containing the generated tags from the model response.
     """
 
     logger.debug(f"Requesting tags from Ollama ({model}) for {img_path}")
-    data, _ = _model_image(_read_image_bytes(img_path) if data is None else data, max_megapixels)
+    data, _ = _model_image(
+        _read_image_bytes(img_path) if data is None else data, max_megapixels, label or Path(img_path).name
+    )
     response = client.chat(
         model=model,
         messages=[{"role": "user", "content": prompt, "images": [data]}],
@@ -1416,6 +1499,7 @@ def get_tags_lm_studio(
     max_megapixels: float = DEFAULT_MAX_MEGAPIXELS,
     *,
     data: bytes | None = None,
+    label: str | None = None,
 ) -> str:
     """
     Encodes the image to base64 and sends a request to an LM Studio server.
@@ -1427,13 +1511,16 @@ def get_tags_lm_studio(
         prompt: The text prompt for generating tags.
         max_megapixels: Pixel budget for the copy sent (see _model_image(); 0 sends the original).
         data: An already read snapshot of the image (_read_image_snapshot()); read from img_path if None.
+        label: How warnings name the image (default its file name).
 
     Returns:
         A string containing the generated tags from the response content.
     """
 
     logger.debug(f"Requesting tags from LM Studio ({model}) for {img_path}")
-    data, mime_type = _model_image(_read_image_bytes(img_path) if data is None else data, max_megapixels)
+    data, mime_type = _model_image(
+        _read_image_bytes(img_path) if data is None else data, max_megapixels, label or Path(img_path).name
+    )
     base64_image = base64.b64encode(data).decode("utf-8")
 
     response = client.chat.completions.create(
@@ -1476,19 +1563,57 @@ _REFUSAL = re.compile(
 
 
 def _json_list(raw_output: str) -> list | None:
-    """The reply as a JSON list: the whole reply, else its first-to-last bracketed segment (None if neither)."""
-    candidates = [raw_output]
-    start, end = raw_output.find("["), raw_output.rfind("]")
-    if start != -1 and end > start:
-        candidates.append(raw_output[start : end + 1])
-    for candidate in candidates:
-        try:
-            parsed = json.loads(candidate)
-        except (ValueError, RecursionError):
-            continue
+    """
+    The reply as a JSON list: the whole reply, else the first list embedded in it that holds a string
+    (so "Image [1]: [...]" finds the tag list), else the first list found (None if there is none).
+    """
+
+    first = first_with_strings = None
+    for candidate in _json_lists(raw_output):
+        strings = [x for x in candidate if isinstance(x, str)]
+        # A list of explanations before the tag list is no answer: prefer one with enough usable tags
+        if normalize_tags([x.strip().lower() for x in strings]) is not None:
+            return candidate
+        if strings and first_with_strings is None:
+            first_with_strings = candidate
+        first = candidate if first is None else first
+    return first_with_strings or first
+
+
+def _json_lists(raw_output: str) -> Generator[list]:
+    """
+    The whole reply if it is a JSON list, then the lists embedded in it that open with a string, also
+    inside a list ([["tag", ...]]): prose brackets such as "[1]" aren't tried. Stops once the attempts
+    have scanned JSON_SCAN_BUDGET_FACTOR times the reply's length, or after MAX_JSON_FAILURES failures.
+    """
+
+    try:
+        parsed = json.loads(raw_output)
+    except (ValueError, RecursionError):
+        pass
+    else:
         if isinstance(parsed, list):
-            return parsed
-    return None
+            yield parsed
+    decoder = json.JSONDecoder()
+    budget = JSON_SCAN_BUDGET_FACTOR * len(raw_output)
+    failures = 0
+    for match in _JSON_STRING_LIST_START.finditer(raw_output):
+        if budget <= 0 or failures >= MAX_JSON_FAILURES:
+            return
+        start = match.start()
+        try:
+            candidate, end = decoder.raw_decode(raw_output, start)
+        except json.JSONDecodeError as error:
+            budget -= error.pos - start + 1
+            failures += 1
+            continue
+        except RecursionError:  # deep nesting: may have scanned the rest of the reply
+            budget -= len(raw_output) - start
+            failures += 1
+            continue
+        budget -= end - start
+        if isinstance(candidate, list):
+            yield candidate
 
 
 def parse_model_output(raw_output: str | None) -> list[str] | None:
@@ -1533,16 +1658,17 @@ def parse_model_output(raw_output: str | None) -> list[str] | None:
         if normalized or any(isinstance(x, str) for x in parsed):
             return normalized
 
-    # Pattern 2: Bullet points at line start (minimum 6 items expected); hyphens inside tags are not bullets.
-    # A Markdown "*" bullet needs a space after it, so a bold "**Tags:**" line is not one.
+    # Pattern 2: Bullet points at line start (MIN_TAGS lines, or fewer lines holding comma-separated tags);
+    # hyphens inside tags are not bullets. A Markdown "*" bullet needs a space after it, so a bold
+    # "**Tags:**" line is not one.
     bullets = re.findall(r"^[ \t]*(?:[-•★●]|\*(?=[ \t]))[ \t]*(\S.*)", raw_output, re.MULTILINE)
-    if len(bullets) >= 6:
-        return normalize_tags([t.strip().strip("\"'").lower() for b in bullets for t in b.split(",")])
+    if (tags := _list_item_tags(bullets)) is not None or len(bullets) >= MIN_TAGS:
+        return tags
 
-    # Pattern 3: Numbered lists like "1. tag" (minimum 6 items expected)
+    # Pattern 3: Numbered lists like "1. tag" (same rule as bullets)
     numbered = re.findall(r"(?<!\d)\d+\.\s+(.+)", raw_output)
-    if len(numbered) >= 6:
-        return normalize_tags([t.strip().strip("\"'").lower() for n in numbered for t in n.split(",")])
+    if (tags := _list_item_tags(numbered)) is not None or len(numbered) >= MIN_TAGS:
+        return tags
 
     # Pattern 4: "Here are the tags:" style intro text extraction. Needs a colon later on the same line
     # ("tags for this image:") or a dash right after, so a list item like "text tags" doesn't count.
@@ -1554,8 +1680,19 @@ def parse_model_output(raw_output: str | None) -> list[str] | None:
     if text_after_intro:
         return normalize_tags(parse_text_tags(text_after_intro.group(1)))
 
-    # Fallback: comma- and/or newline-separated
-    return normalize_tags([tag.strip().strip("\"'").lower() for tag in re.split(r"[,\n]", raw_output) if tag.strip()])
+    # Fallback: comma- and/or newline-separated; a stray list marker ("- ", "2. ") is not part of the tag
+    pieces = (_LIST_MARKER.sub("", tag.strip()) for tag in re.split(r"[,\n]", raw_output))
+    return normalize_tags([tag.strip("\"'").lower() for tag in pieces if tag])
+
+
+_JSON_STRING_LIST_START = re.compile(r'\[\s*"')
+_LIST_MARKER = re.compile(r"^(?:[-•★●*]|\d+\.)\s+")
+
+
+def _list_item_tags(items: list[str]) -> list[str] | None:
+    """The normalized tags of bullet or numbered list items, each of which may hold comma-separated tags."""
+
+    return normalize_tags([t.strip().strip("\"'").lower() for item in items for t in item.split(",")])
 
 
 def parse_text_tags(text: str) -> list[str]:
@@ -1579,7 +1716,7 @@ def parse_text_tags(text: str) -> list[str]:
     return tags
 
 
-def normalize_tags(tags: list[str], min_count: int = 6, max_count: int = 12) -> list[str] | None:
+def normalize_tags(tags: list[str], min_count: int = MIN_TAGS, max_count: int = MAX_TAGS) -> list[str] | None:
     """Normalize tags and enforce count constraints.
 
     Normalizes each tag (lowercase, strip whitespace), drops tags longer than
@@ -1707,6 +1844,7 @@ def process_single_image(
     stop_event: threading.Event,
     max_megapixels: float = DEFAULT_MAX_MEGAPIXELS,
     found: os.stat_result | None = None,
+    label: str | None = None,
 ) -> tuple[str, str, str, float]:
     """Handles the full pipeline for a single image: validation -> AI -> tagging.
 
@@ -1719,69 +1857,72 @@ def process_single_image(
         stop_event: A threading.Event to monitor for user cancellation.
         max_megapixels: Pixel budget for the copy sent to the model (0 sends the original).
         found: The file's lstat from _find_images(); a different file at the path is refused.
+        label: How the image is named in the output and the log (default its file name).
 
     Returns:
-        A tuple containing (status, filename, message, duration).
+        A tuple containing (status, label, message, duration).
     """
+
+    name = label or img_path.name
 
     # After Q, queued images stop here, before anything is read: a big batch then stops promptly
     if stop_event.is_set():
-        logger.info(f"Cancelled before start: {img_path.name}")
-        return "CANCELLED", img_path.name, "Cancelled by user", 0
+        logger.info(f"Cancelled before start: {name}")
+        return "CANCELLED", name, "Cancelled by user", 0
 
-    logger.info(f"Processing {img_path.name}")
+    logger.info(f"Processing {name}")
     # One guarded read serves the format and skip checks and the model; tag_image() then refuses
     # a file that no longer matches it (replaced or modified while the model was working)
     try:
         data, snapshot = _read_image_snapshot(img_path, found)
     except OSError as e:  # e.g. a folder writable by others, a symlinked folder or no read permission
-        logger.warning(f"Failed: could not read {img_path.name}: {e}")
-        return "FAILED", img_path.name, f"Could not read image: {e}", 0
+        logger.warning(f"Failed: could not read {name}: {e}")
+        return "FAILED", name, f"Could not read image: {e}", 0
     fmt = get_image_format(data)
     if fmt is None:
-        logger.warning(f"Failed: unreadable image {img_path.name}")
-        return "FAILED", img_path.name, "Unreadable image (unsupported or corrupted file)", 0
+        logger.warning(f"Failed: unreadable image {name}")
+        return "FAILED", name, "Unreadable image (unsupported or corrupted file)", 0
     if fmt not in TAGGABLE_FORMATS:
         # e.g. a BMP named .jpg or an MPO (multi-picture) JPEG: fail before asking the model
-        logger.warning(f"Failed: {img_path.name} has unsupported format {fmt}")
-        return "FAILED", img_path.name, f"Unsupported file format: {fmt}", 0
+        logger.warning(f"Failed: {name} has unsupported format {fmt}")
+        return "FAILED", name, f"Unsupported file format: {fmt}", 0
 
     # Skip check
     if is_already_processed(img_path, fmt, data):
-        logger.info(f"Skipping already processed image: {img_path.name}")
-        return "SKIPPED", img_path.name, "Skipped: Already Tagged", 0
+        logger.info(f"Skipping already processed image: {name}")
+        return "SKIPPED", name, "Skipped: Already Tagged", 0
 
     start = time.monotonic()  # Start timing the actual processing
     try:
         get_tags = get_tags_ollama if backend == "ollama" else get_tags_lm_studio
-        raw_output = get_tags(client, model, img_path, prompt, max_megapixels, data=data)
+        raw_output = get_tags(client, model, img_path, prompt, max_megapixels, data=data, label=name)
 
         # Parse model output robustly (handles JSON, bullets, intro text, or comma-separated)
         parsed_tags = parse_model_output(raw_output)
 
         if not parsed_tags:
             logger.warning(
-                f"Failed to extract valid tags from model response for {img_path.name} after {time.monotonic() - start:.1f}s"
+                f"Failed to extract valid tags from model response for {name} after {time.monotonic() - start:.1f}s"
             )
             return (
                 "FAILED",
-                img_path.name,
+                name,
                 "Invalid or insufficient tags returned from model",
                 time.monotonic() - start,
             )
 
-        tag_image(str(img_path), parsed_tags, fmt=fmt, expected=snapshot)
-        logger.info(f"Tagged {img_path.name} in {time.monotonic() - start:.1f}s with {parsed_tags}")
+        tag_image(str(img_path), parsed_tags, fmt=fmt, expected=snapshot, label=name)
+        logger.info(f"Tagged {name} in {time.monotonic() - start:.1f}s with {parsed_tags}")
         return (
             "SUCCESS",
-            img_path.name,
+            name,
             f"Generated Tags: {parsed_tags}",
             time.monotonic() - start,
         )
 
     except Exception as e:
-        logger.exception(f"Error processing {img_path.name} after {time.monotonic() - start:.1f}s")
-        return "FAILED", img_path.name, str(e), time.monotonic() - start
+        logger.exception(f"Error processing {name} after {time.monotonic() - start:.1f}s")
+        return "FAILED", name, str(e), time.monotonic() - start
 
 
 @dataclass
@@ -1793,6 +1934,7 @@ class _RunStats:
     failed: int = 0
     success_duration: float = 0.0
     failed_log: list[tuple[str, str]] = field(default_factory=list)
+    interrupted: bool = False  # stopped by Ctrl+C
 
     def record(self, status: str, name: str, message: str, duration: float) -> None:
         """Prints one process_single_image() result and adds it to the totals."""
@@ -1870,25 +2012,27 @@ def _lstat_or_none(path: Path) -> os.stat_result | None:
 def _load_prompt() -> str:
     """
     Loads prompt.txt from the script directory, falling back to DEFAULT_PROMPT
-    if it doesn't exist. Exits the program if it exists but cannot be read.
+    if it doesn't exist.
+
+    Raises:
+        _PromptError: prompt.txt exists but can't be read or is empty.
     """
 
     prompt_file = Path(__file__).parent / "prompt.txt"
     if not prompt_file.exists():
-        logger.warning(f"prompt.txt not found at {prompt_file}; using default")
-        print(f"Warning: Could not read prompt.txt from {prompt_file}. Falling back to default.")
+        _warn(f"prompt.txt not found at {prompt_file}; using the default prompt")
         return DEFAULT_PROMPT
 
     try:
         prompt = prompt_file.read_text(encoding="utf-8").strip()
     except Exception as e:
         logger.exception("Failed to read prompt.txt")
-        print(f"Error: Could not read prompt.txt from {prompt_file}: {e}")
-        sys.exit(1)
+        raise _PromptError(f"Could not read prompt.txt from {prompt_file}: {e}") from e
     if not prompt:
         logger.error(f"prompt.txt at {prompt_file} is empty")
-        print(f"Error: prompt.txt at {prompt_file} is empty. Write a prompt into it or delete it to use the default.")
-        sys.exit(1)
+        raise _PromptError(
+            f"prompt.txt at {prompt_file} is empty. Write a prompt into it or delete it to use the default."
+        )
     logger.info(f"Using prompt from {prompt_file}")
     return prompt
 
@@ -1906,21 +2050,40 @@ def _create_client(backend: str, host: str, timeout: float = DEFAULT_TIMEOUT) ->
         The ollama Client or the LM Studio OpenAI client.
     """
 
+    # Imported here, not at startup: --clear and --help need neither SDK, and each run only one
+    sdk = _backend_sdk(backend)
     # Both SDKs follow redirects by default, which would let the selected server send the request
     # (image and prompt) on to any other host this machine can reach.
     if backend == "ollama":
         # The ollama client adds OLLAMA_API_KEY (meant for ollama.com) to every host; strip it per request
-        return OllamaClient(host=host, timeout=timeout, follow_redirects=False, auth=_without_authorization)
+        return sdk.Client(host=host, timeout=timeout, follow_redirects=False, auth=_without_authorization)
     # No retries: a timed-out request would be resent to a server still busy with it. Omit() drops the
     # OpenAI-Organization/-Project headers the SDK would otherwise fill in from OPENAI_ORG_ID/OPENAI_PROJECT_ID.
-    return OpenAI(
+    return sdk.OpenAI(
         base_url=f"{host.rstrip('/')}/v1",
         api_key="lm-studio",
         timeout=timeout,
         max_retries=0,
-        default_headers={"OpenAI-Organization": Omit(), "OpenAI-Project": Omit()},
-        http_client=DefaultHttpxClient(follow_redirects=False),
+        default_headers={"OpenAI-Organization": sdk.Omit(), "OpenAI-Project": sdk.Omit()},
+        http_client=sdk.DefaultHttpxClient(follow_redirects=False),
     )
+
+
+def _backend_sdk(backend: str) -> Any:
+    """
+    Imports the client package of the backend (ollama or openai).
+
+    Raises:
+        _ServerCheckError: The package is not installed.
+    """
+
+    package = "ollama" if backend == "ollama" else "openai"
+    try:
+        return importlib.import_module(package)
+    except ImportError as e:
+        raise _ServerCheckError(
+            f"The {backend} backend needs the '{package}' package: python3 -m pip install -r requirements.txt ({e})"
+        ) from e
 
 
 def _without_authorization(request: Any) -> Any:
@@ -1932,6 +2095,10 @@ def _without_authorization(request: Any) -> Any:
 
 class _ServerCheckError(Exception):
     """The model server can't be reached or doesn't offer the requested model."""
+
+
+class _PromptError(Exception):
+    """prompt.txt exists but can't be used."""
 
 
 def _available_models(client: Any, backend: str) -> list[str]:
@@ -1961,6 +2128,7 @@ def _check_server(backend: str, host: str, model: str, timeout: float = DEFAULT_
     """
 
     label = "Ollama" if backend == "ollama" else "LM Studio"
+    _backend_sdk(backend)  # a missing package is no connection problem
     try:
         with contextlib.closing(_create_client(backend, host, min(timeout, SERVER_CHECK_TIMEOUT))) as client:
             models = _available_models(client, backend)
@@ -1983,7 +2151,7 @@ def _check_server(backend: str, host: str, model: str, timeout: float = DEFAULT_
 
 
 def _run_tasks(
-    image_files: dict[Path, os.stat_result | None],
+    image_files: Mapping[Path, os.stat_result | None],
     client: Any,
     backend: str,
     model: str,
@@ -1991,47 +2159,107 @@ def _run_tasks(
     max_workers: int,
     stop_event: threading.Event,
     max_megapixels: float = DEFAULT_MAX_MEGAPIXELS,
+    root: Path | None = None,
 ) -> _RunStats:
-    """Tags image_files (path -> lstat from _find_images()) concurrently with a progress bar; returns the totals."""
+    """
+    Tags image_files (path -> lstat from _find_images()) concurrently with a progress bar; returns the totals.
+    With root (recursive runs), images are named by their path below it rather than their file name.
+
+    The first Ctrl+C stops like Q (running images finish, queued ones are cancelled) and sets
+    stats.interrupted; a second one raises KeyboardInterrupt.
+    """
 
     stats = _RunStats()
+    labels = {img_path: _image_label(img_path, root) for img_path in image_files}
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        future_to_image = {
-            executor.submit(
-                process_single_image,
-                img_path,
-                client,
-                backend,
-                model,
-                prompt,
-                stop_event,
-                max_megapixels,
-                found,
-            ): img_path
-            for img_path, found in image_files.items()
-        }
+        try:
+            future_to_image = {
+                executor.submit(
+                    process_single_image,
+                    img_path,
+                    client,
+                    backend,
+                    model,
+                    prompt,
+                    stop_event,
+                    max_megapixels,
+                    found,
+                    labels[img_path],
+                ): labels[img_path]
+                for img_path, found in image_files.items()
+            }
 
-        stopped_notified = False
-        for future in tqdm(
-            as_completed(future_to_image),
-            total=len(image_files),
-            desc="Processing images",
-        ):
-            if stop_event.is_set() and not stopped_notified:
-                tqdm.write("  [!] Stop signal received (Q pressed). Finishing currently running tasks...")
-                logger.info("Stop requested (Q); finishing in-flight images, cancelling queued ones")
-                stopped_notified = True
-
-            try:
-                stats.record(*future.result())
-            except Exception as e:  # one bad image must not abort the batch
-                img_path = future_to_image[future]
-                logger.exception(f"Unexpected error for {img_path}")
-                tqdm.write(_shown(f"  [!] {img_path} -> Unexpected Error: {e}"))
-                stats.failed += 1
-                stats.failed_log.append((_shown(img_path.name), _shown(f"Unexpected Error: {e}")))
+            _collect_results(future_to_image, stop_event, stats)
+        except KeyboardInterrupt:  # also while submitting: queued images must be cancelled
+            stop_event.set()  # else the executor runs every queued image before it lets go
+            raise
 
     return stats
+
+
+def _collect_results(future_to_image: dict[Future, str], stop_event: threading.Event, stats: _RunStats) -> None:
+    """Records tasks as they finish, with a progress bar; the first Ctrl+C stops like Q (see _run_tasks())."""
+
+    pending = set(future_to_image)
+    stopped_notified = False
+    with tqdm(total=len(future_to_image), desc="Processing images") as progress:
+        while pending:
+            try:
+                stopped_notified = _record_finished(
+                    future_to_image, pending, stop_event, stats, progress, stopped_notified
+                )
+            except KeyboardInterrupt:
+                if stats.interrupted:
+                    raise
+                stats.interrupted = True
+                stop_event.set()
+
+
+def _record_finished(
+    future_to_image: dict[Future, str],
+    pending: set[Future],
+    stop_event: threading.Event,
+    stats: _RunStats,
+    progress: tqdm,
+    stopped_notified: bool,
+) -> bool:
+    """
+    Waits briefly for tasks to finish and records them, removing each from pending only as it is
+    recorded: a Ctrl+C in between leaves the rest for the next call. Returns whether the stop was announced.
+    """
+
+    # A timeout, so Ctrl+C gets through on Windows too, where a wait without one can't be interrupted
+    done, _ = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+    if stop_event.is_set() and not stopped_notified:
+        reason = "Ctrl+C" if stats.interrupted else "Q pressed"
+        tqdm.write(f"  [!] Stop signal received ({reason}). Finishing currently running tasks...")
+        logger.info(f"Stop requested ({reason}); finishing in-flight images, cancelling queued ones")
+        stopped_notified = True
+    for future in done:
+        pending.discard(future)
+        _record_result(stats, future, future_to_image[future])
+        progress.update()
+    return stopped_notified
+
+
+def _image_label(img_path: Path, root: Path | None) -> str:
+    """The image's path below root (-r: names repeat across folders), else its file name."""
+    if root is not None:
+        with contextlib.suppress(ValueError):
+            return str(img_path.relative_to(_without_leading_parent_refs(root)))
+    return img_path.name
+
+
+def _record_result(stats: _RunStats, future: Future, label: str) -> None:
+    """Adds one finished process_single_image() task (for the image named label) to the totals."""
+
+    try:
+        stats.record(*future.result())
+    except Exception as e:  # one bad image must not abort the batch
+        logger.exception(f"Unexpected error for {label}")
+        tqdm.write(_shown(f"  [!] {label} -> Unexpected Error: {e}"))
+        stats.failed += 1
+        stats.failed_log.append((_shown(label), _shown(f"Unexpected Error: {e}")))
 
 
 def _print_report(stats: _RunStats, total_seconds: float) -> None:
@@ -2088,14 +2316,16 @@ def clear_directory(
     logger.info(
         f"Clearing tags from {len(image_files)} images in {directory} (recursive={recursive}, workers={max_workers})"
     )
+    root = Path(directory) if recursive else None
+    labels = [_image_label(img_path, root) for img_path in image_files]
     if max_workers > 1:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            list(executor.map(clear_tags, image_files, image_files.values()))
+            results = list(executor.map(clear_tags, image_files, image_files.values(), labels))
     else:
-        for img_path, found in image_files.items():
-            clear_tags(img_path, found)
-    print("Done.")
-    logger.info("Clearing finished")
+        results = [clear_tags(*item, label) for item, label in zip(image_files.items(), labels, strict=True)]
+    failed = results.count(False)
+    print(f"Done: {len(results) - failed} cleared, {failed} failed.")
+    logger.info(f"Clearing finished: {len(results) - failed} cleared, {failed} failed")
 
 
 def process_directory(
@@ -2128,7 +2358,9 @@ def process_directory(
         max_megapixels: Pixel budget for the copy of each image sent to the model (0 sends the original).
 
     Raises:
+        _PromptError: When tagging, prompt.txt exists but can't be used.
         _ServerCheckError: When tagging, the server could not be reached or does not list the model.
+        KeyboardInterrupt: Ctrl+C stopped the run (raised after the report).
     """
 
     if clear:
@@ -2163,10 +2395,8 @@ def process_directory(
     try:
         print(f"Starting concurrent processing (max_workers={max_workers}).")
         print("Press 'q' at any time to stop and see the current report.\n")
-        stats = _run_tasks(image_files, client, backend, model, prompt, max_workers, stop_event, max_megapixels)
-    except Exception as e:
-        print(f"An unexpected error occurred during processing: {e}")
-        raise
+        root = Path(directory) if recursive else None
+        stats = _run_tasks(image_files, client, backend, model, prompt, max_workers, stop_event, max_megapixels, root)
     finally:
         # Also stops the quit listener after a normal finish, so it restores the
         # terminal (POSIX) and the report isn't held up waiting for it.
@@ -2179,6 +2409,8 @@ def process_directory(
     logger.info(
         f"Finished in {total_seconds:.1f}s: {stats.success} tagged, {stats.skipped} skipped, {stats.failed} failed"
     )
+    if stats.interrupted:  # after the report: the caller (and a calling shell script) still sees the interruption
+        raise KeyboardInterrupt
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2259,8 +2491,8 @@ def main(argv: list[str] | None = None) -> int:
         argv: The arguments without the program name; defaults to sys.argv[1:].
 
     Returns:
-        The exit code: 0, or 1 for invalid arguments, an unopenable log, an unsafe or unreadable
-        image folder or an unreachable server (or one without the model).
+        The exit code: 0, 1 for invalid arguments, an unopenable log, an unusable prompt.txt, an unsafe
+        or unreadable image folder or an unreachable server (or one without the model), or 130 after Ctrl+C.
     """
 
     args = _build_parser().parse_args(argv)
@@ -2302,9 +2534,14 @@ def main(argv: list[str] | None = None) -> int:
         logger.exception("Refused the image folder")
         print(f"Error: {_shown(str(e))}")
         return 1
-    except _ServerCheckError as e:  # already logged by _check_server(); the model names come from the server
+    # Already logged; the model names come from the server, the prompt path from the file system
+    except (_ServerCheckError, _PromptError) as e:
         print(f"Error: {_shown(str(e))}")
         return 1
+    except KeyboardInterrupt:
+        logger.info("Interrupted by Ctrl+C")
+        print("Interrupted.")
+        return 130
     return 0
 
 

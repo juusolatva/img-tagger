@@ -137,7 +137,9 @@ def test_auto_heals_corrupt_metadata_via_pillow(tmp_path, monkeypatch, capsys, e
     monkeypatch.setattr(img_tagger.pyexiv2, "ImageData", corrupt)
     img_tagger.clear_tags(path)
 
-    assert "Repaired and cleared (Pillow)" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Repaired and cleared (Pillow)" in out
+    assert "Warning: Corrupted metadata in a.jpg" in out  # the re-encode is lossy, so it is shown
     with Image.open(path) as img:
         assert img.format == "JPEG"
     assert leftover_temp_files(tmp_path) == []

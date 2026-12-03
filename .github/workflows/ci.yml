@@ -49,10 +49,15 @@ jobs:
         with:
           python-version: "3.13"
 
+      # Checksum-verified uv; Dependabot updates the action but not `version`: keep it in step with your local uv
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: "0.13.7"
+          enable-cache: false
+
       # Dependabot bumps requirements*.txt but can't regenerate the lock, so fail when they disagree.
       - name: Check requirements-dev.lock is up to date
         run: |
-          python -m pip install --only-binary :all: uv==0.13.5
           cp requirements-dev.lock "$RUNNER_TEMP/relocked.lock"
           uv pip compile requirements-dev.txt --universal --python-version 3.13 --generate-hashes --no-header -o "$RUNNER_TEMP/relocked.lock"
           diff -u requirements-dev.lock "$RUNNER_TEMP/relocked.lock" || {

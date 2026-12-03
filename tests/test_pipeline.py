@@ -5,6 +5,7 @@ import os
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from conftest import (
@@ -163,8 +164,20 @@ class TestProcessDirectory:
         self._populate(tmp_path)
         self._run(tmp_path, recursive=True)
 
-        assert "Processed images: 5" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "Processed images: 5" in out
+        assert f"[✓] {Path('sub', 'nested.jpg')} ->" in out  # names repeat across folders, so show the folder
+        assert "[✓] a.jpg ->" in out
         assert img_tagger.is_already_processed(tmp_path / "sub" / "nested.jpg")
+
+    def test_relative_names_in_the_failure_list(self, tmp_path, fake_ollama, capsys):
+        for folder in ("2024", "2025"):
+            (tmp_path / folder).mkdir()
+            (tmp_path / folder / "IMG_0001.jpg").write_bytes(b"not an image")
+        self._run(tmp_path, recursive=True)
+        out = capsys.readouterr().out.split("--- Failed files details ---")[1]
+        assert f"* {Path('2024', 'IMG_0001.jpg')} -> Unreadable image" in out
+        assert f"* {Path('2025', 'IMG_0001.jpg')} -> Unreadable image" in out
 
     @pytest.mark.parametrize("workers", [1, 4])
     def test_worker_counts(self, tmp_path, fake_ollama, capsys, workers):
@@ -243,7 +256,7 @@ class TestProcessDirectory:
 
         self._run(images)
 
-        assert "Falling back to default" in capsys.readouterr().out
+        assert "Warning: prompt.txt not found" in capsys.readouterr().out
         assert fake_ollama.instances[-1].calls[0]["messages"][0]["content"] == img_tagger.DEFAULT_PROMPT
 
     def test_custom_prompt_file_is_stripped(self, tmp_path, fake_ollama, monkeypatch, capsys):
@@ -269,11 +282,9 @@ class TestProcessDirectory:
         images.mkdir()
         make_image(images / "a.jpg")
 
-        with pytest.raises(SystemExit) as exc:
-            self._run(images)
+        assert img_tagger.main([str(images)]) == 1  # an error message, no SystemExit or traceback
 
-        assert exc.value.code == 1
-        assert "prompt.txt at" in capsys.readouterr().out
+        assert "Error: prompt.txt at" in capsys.readouterr().out
         assert fake_ollama.instances == []
 
     def test_default_prompt_sentences_are_separated(self):
@@ -287,10 +298,8 @@ class TestProcessDirectory:
         images.mkdir()
         make_image(images / "a.jpg")
 
-        with pytest.raises(SystemExit) as exc:
-            self._run(images)
+        assert img_tagger.main([str(images)]) == 1
 
-        assert exc.value.code == 1
         assert "Error: Could not read prompt.txt" in capsys.readouterr().out
         assert fake_ollama.instances == []
         assert not img_tagger.is_already_processed(images / "a.jpg")
@@ -452,6 +461,33 @@ class TestListenForQuitCbreak:
             time.sleep(0.02)
         return False
 
+    def test_background_job_leaves_the_terminal_alone(self, monkeypatch):
+        # A background job that changes terminal settings (SIGTTOU) or reads them (SIGTTIN) is stopped
+        import termios
+
+        master_fd, slave_fd = os.openpty()
+        original = termios.tcgetattr(slave_fd)
+        background = [True]
+        own_group = os.getpgrp()
+        monkeypatch.setattr(img_tagger.os, "tcgetpgrp", lambda fd: own_group + 1 if background[0] else own_group)
+        reader = os.fdopen(slave_fd, "r")
+        monkeypatch.setattr(sys, "stdin", reader)
+        event = threading.Event()
+        thread = threading.Thread(target=img_tagger.listen_for_quit, args=(event,), daemon=True)
+        thread.start()
+        try:
+            os.write(master_fd, b"q\n")
+            time.sleep(0.3)
+            assert not event.is_set()
+            assert termios.tcgetattr(slave_fd) == original
+            background[0] = False  # `fg`: now the line is read
+            assert event.wait(timeout=3)
+        finally:
+            event.set()
+            thread.join(timeout=3)
+            reader.close()
+            os.close(master_fd)
+
     def test_switches_terminal_to_cbreak(self, tty_listener):
         *_, in_cbreak, _ = tty_listener
         assert self.wait_until(in_cbreak)
@@ -540,6 +576,14 @@ class TestListenForQuitWindows:
 
 
 class TestClearDirectory:
+    def test_clear_directory_counts_failures(self, tmp_path, capsys):
+        make_image(tmp_path / "a.jpg")
+        (tmp_path / "broken.png").write_bytes(b"not an image")
+        img_tagger.clear_directory(str(tmp_path))
+        out = capsys.readouterr().out
+        assert "Failed to clear broken.png" in out
+        assert out.rstrip().endswith("Done: 1 cleared, 1 failed.")
+
     def test_clear_directory_removes_tags(self, tmp_path, capsys):
         top_jpg = make_image(tmp_path / "a.jpg")
         top_gif = make_gif(tmp_path / "b.gif")
@@ -554,7 +598,8 @@ class TestClearDirectory:
 
         out = capsys.readouterr().out
         assert "Resetting tags for 3 images" in out
-        assert "Done." in out
+        assert "Done: 3 cleared, 0 failed." in out
+        assert f"for: {Path('sub', 'c.png')}" in out  # -r names the subfolder
         assert not img_tagger.is_already_processed(top_jpg)
         assert not img_tagger.is_already_processed(top_gif)
         assert not img_tagger.is_already_processed(nested)
@@ -614,6 +659,90 @@ class TestSnapshotPipeline:
         assert status == "FAILED"
         assert message.startswith("Could not read image:")
         assert client.calls == []
+
+
+class TestCtrlC:
+    """The first Ctrl+C stops like Q and still prints the report; a second one aborts."""
+
+    @staticmethod
+    def interrupt_wait(monkeypatch, times=1):
+        """Make the first `times` waits for finished tasks raise KeyboardInterrupt, as Ctrl+C would."""
+        real_wait = img_tagger.wait
+        calls = []
+
+        def interrupted(*args, **kwargs):
+            calls.append(1)
+            if len(calls) <= times:
+                raise KeyboardInterrupt
+            return real_wait(*args, **kwargs)
+
+        monkeypatch.setattr(img_tagger, "wait", interrupted)
+
+    def test_first_ctrl_c_cancels_queued_images_and_prints_the_report(
+        self, tmp_path, fake_ollama, monkeypatch, capsys, no_quit_listener
+    ):
+        for i in range(5):
+            make_image(tmp_path / f"img{i}.jpg")
+        self.interrupt_wait(monkeypatch)
+
+        assert img_tagger.main([str(tmp_path)]) == 130
+
+        out = capsys.readouterr().out
+        assert "Stop signal received (Ctrl+C)" in out
+        assert "PROCESSING REPORT" in out
+        assert out.rstrip().endswith("Interrupted.")
+        # Only an image the worker had already started may reach the model
+        assert len(fake_ollama.instances[-1].calls) <= 1
+
+    def test_second_ctrl_c_aborts(self, tmp_path, monkeypatch):
+        images = {make_image(tmp_path / f"img{i}.jpg"): None for i in range(3)}
+        self.interrupt_wait(monkeypatch, times=2)
+        event = threading.Event()
+
+        with pytest.raises(KeyboardInterrupt):
+            img_tagger._run_tasks(images, FakeOllamaClient(), "ollama", "m", "p", 1, event)
+        assert event.is_set()
+
+    def test_ctrl_c_while_recording_stops_like_q(self, tmp_path, monkeypatch):
+        # Outside the wait too, the first Ctrl+C must not lose the report or let queued images run
+        images = {make_image(tmp_path / f"img{i}.jpg"): None for i in range(5)}
+        client = FakeOllamaClient()
+        event = threading.Event()
+        real_record = img_tagger._record_result
+        calls = []
+
+        def interrupted_once(*args):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyboardInterrupt
+            real_record(*args)
+
+        monkeypatch.setattr(img_tagger, "_record_result", interrupted_once)
+        stats = img_tagger._run_tasks(images, client, "ollama", "m", "p", 1, event)
+        assert stats.interrupted
+        assert event.is_set()
+        assert len(client.calls) < len(images)
+
+    def test_ctrl_c_while_submitting_cancels_queued_images(self, tmp_path, monkeypatch):
+        images = {make_image(tmp_path / f"img{i}.jpg"): None for i in range(5)}
+        client = FakeOllamaClient()
+        event = threading.Event()
+
+        class InterruptedExecutor(img_tagger.ThreadPoolExecutor):
+            submitted = 0
+
+            def submit(self, *args, **kwargs):
+                InterruptedExecutor.submitted += 1
+                if InterruptedExecutor.submitted == 3:
+                    raise KeyboardInterrupt
+                return super().submit(*args, **kwargs)
+
+        monkeypatch.setattr(img_tagger, "ThreadPoolExecutor", InterruptedExecutor)
+        with pytest.raises(KeyboardInterrupt):
+            img_tagger._run_tasks(images, client, "ollama", "m", "p", 1, event)
+        assert event.is_set()
+        # Two were submitted; at most the one the worker had already started reaches the model
+        assert len(client.calls) <= 1
 
 
 def test_unexpected_task_error_is_listed_in_the_report(tmp_path, monkeypatch, capsys):

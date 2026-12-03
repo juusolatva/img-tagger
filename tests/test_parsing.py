@@ -1,5 +1,7 @@
 """Tests for model-output parsing: parse_model_output(), parse_text_tags(), normalize_tags()."""
 
+import time
+
 import pytest
 
 import img_tagger
@@ -334,3 +336,58 @@ class TestParseModelOutputEdgeCases:
 
     def test_json_object_reply_uses_its_bracketed_list(self):
         assert parse_model_output('{"tags": ["photo", "sunset", "beach", "ocean", "sky", "clouds"]}') == SIX
+
+    def test_json_list_after_bracketed_prose(self):
+        # "[1]: [...]" is no JSON; the tag list must still be found instead of being split on commas
+        assert parse_model_output('Image [1]: ["photo", "sunset", "beach", "ocean", "sky", "clouds"]') == SIX
+
+    def test_explanatory_json_list_before_the_tag_list(self):
+        raw = (
+            'I looked at ["the colours", "the text"] and chose: ["photo", "sunset", "beach", "ocean", "sky", "clouds"]'
+        )
+        assert parse_model_output(raw) == SIX
+
+    def test_json_tag_list_after_many_prose_brackets(self):
+        raw = " ".join(f"[{n}]" for n in range(100)) + ' ["photo", "sunset", "beach", "ocean", "sky", "clouds"]'
+        assert parse_model_output(raw) == SIX
+
+    def test_json_tag_list_after_many_failing_string_lists(self):
+        # Well past the 32 attempts an earlier version allowed
+        raw = '["note" x ' * 900 + '["photo", "sunset", "beach", "ocean", "sky", "clouds"]'
+        assert parse_model_output(raw) == SIX
+
+    @pytest.mark.parametrize(
+        "raw",
+        ['["x", ' * 40_000, "".join('["' + 'x","' * 50 for _ in range(900)), ('["see [' + '"a", ' * 30) * 2000],
+    )
+    def test_adversarial_json_scans_stay_fast(self, raw):
+        start = time.monotonic()
+        parse_model_output(raw)
+        assert time.monotonic() - start < 5
+
+    def test_many_unterminated_string_lists_do_not_take_long(self):
+        start = time.monotonic()
+        assert parse_model_output('["a ' * 50_000) is None
+        assert time.monotonic() - start < 5
+
+    def test_nested_json_list_uses_the_inner_list(self):
+        assert parse_model_output('[["photo", "sunset", "beach", "ocean", "sky", "clouds"]]') == SIX
+
+    def test_many_brackets_do_not_take_long(self):
+        start = time.monotonic()
+        assert parse_model_output("[" * 200_000) is None
+        assert time.monotonic() - start < 5
+
+    @pytest.mark.parametrize("marker", ["- ", "* ", "• ", "{n}. "])
+    def test_few_list_lines_with_comma_separated_tags(self, marker):
+        lines = ["photo, sunset", "beach, ocean", "sky, clouds"]
+        raw = "\n".join(f"{marker.format(n=n)}{line}" for n, line in enumerate(lines, 1))
+        assert parse_model_output(raw) == SIX
+
+    def test_six_list_lines_without_valid_tags_are_not_reparsed(self):
+        raw = "\n".join(f"- {'x' * 80}{n}" for n in range(6))
+        assert parse_model_output(raw) is None
+
+    def test_stray_list_markers_are_not_part_of_fallback_tags(self):
+        raw = "photo, sunset, beach\n- ocean, sky\n2. clouds"
+        assert parse_model_output(raw) == SIX

@@ -19,6 +19,8 @@ MARKER = "[PROCESSED BY AI]"
 SAMPLE_TAGS = ["photo", "sunset", "beach", "ocean", "sky", "clouds"]
 # What the fake servers list for _check_server(): the tests' model and the CLI default
 FAKE_MODELS = ["test-model", "qwen3-vl:8b"]
+# Tests talking to local stub servers clear these, or httpx would send 127.0.0.1 through the proxy
+PROXY_VARIABLES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
 # extension -> Pillow format name
 STATIC_FORMATS = {"jpg": "JPEG", "jpeg": "JPEG", "png": "PNG", "webp": "WEBP"}
@@ -251,21 +253,21 @@ class FakeOpenAIClient:
 
 @pytest.fixture
 def fake_ollama(monkeypatch: pytest.MonkeyPatch):
-    import img_tagger
+    import ollama
 
     FakeOllamaClient.instances = []
     FakeOllamaClient.reply = ", ".join(SAMPLE_TAGS)
-    monkeypatch.setattr(img_tagger, "OllamaClient", FakeOllamaClient)
+    monkeypatch.setattr(ollama, "Client", FakeOllamaClient)  # img_tagger imports the SDK when it needs it
     return FakeOllamaClient
 
 
 @pytest.fixture
 def fake_openai(monkeypatch: pytest.MonkeyPatch):
-    import img_tagger
+    import openai
 
     FakeOpenAIClient.instances = []
     FakeOpenAIClient.reply = ", ".join(SAMPLE_TAGS)
-    monkeypatch.setattr(img_tagger, "OpenAI", FakeOpenAIClient)
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAIClient)
     return FakeOpenAIClient
 
 
