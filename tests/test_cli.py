@@ -88,6 +88,15 @@ class TestMain:
         assert code == 0
         assert "Cleared metadata" in out
 
+    def test_ctrl_c_during_the_image_search(self, capsys, tmp_path, monkeypatch):
+        def interrupted(*args):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(img_tagger, "_find_images", interrupted)
+        code, out = call_main(capsys, str(tmp_path), "-r")
+        assert code == 130
+        assert out.rstrip().endswith("Interrupted.")
+
     def test_missing_directory(self, capsys, tmp_path):
         code, out = call_main(capsys, str(tmp_path / "nope"))
         assert code == 1

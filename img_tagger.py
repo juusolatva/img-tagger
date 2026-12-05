@@ -174,7 +174,14 @@ def _open_log(path: Path) -> TextIO:
     else planted, e.g. in /tmp, would receive the raw model replies).
     """
 
-    fd = _open_log_fd(path)
+    if os.name == "nt":
+        # A new log gets a private DACL instead of the folder's inherited one (which may let others read it)
+        access = _Win.FILE_APPEND_DATA | _Win.READ_CONTROL
+        fd = _win_open(path, access, _Win.SHARE_ALL, _Win.OPEN_ALWAYS, security=_windows_private_security())
+    else:
+        # O_NONBLOCK: opening a FIFO fails (ENXIO) instead of waiting for a reader
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        fd = os.open(path, flags, 0o600)  # private: the log holds raw model replies and file paths
     try:
         _check_log_file(fd, path)
         if os.name != "nt":
@@ -184,18 +191,6 @@ def _open_log(path: Path) -> TextIO:
     except BaseException:
         os.close(fd)
         raise
-
-
-def _open_log_fd(path: Path) -> int:
-    """Opens the log for appending without following a link at the leaf; a new log is private to this user."""
-
-    if os.name == "nt":
-        # A new log gets a private DACL instead of the folder's inherited one (which may let others read it)
-        access = _Win.FILE_APPEND_DATA | _Win.READ_CONTROL
-        return _win_open(path, access, _Win.SHARE_ALL, _Win.OPEN_ALWAYS, security=_windows_private_security())
-    # O_NONBLOCK: opening a FIFO fails (ENXIO) instead of waiting for a reader
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-    return os.open(path, flags, 0o600)  # private: the log holds raw model replies and file paths
 
 
 def _check_log_file(fd: int, path: Path) -> None:
@@ -211,7 +206,7 @@ def _check_log_file(fd: int, path: Path) -> None:
 def _is_regular_file(info: os.stat_result) -> bool:
     """Whether an opened file is a regular file, and on Windows not a reparse point."""
 
-    return stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & _Win.ATTRIBUTE_REPARSE_POINT
+    return stat.S_ISREG(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & _Win.ATTRIBUTE_REPARSE_POINT)
 
 
 def _owned_by_current_user(fd: int, info: os.stat_result) -> bool:
@@ -1334,13 +1329,13 @@ def _append_blocks_without_comments(output: bytearray, source: bytes, position: 
     while position < len(source):
         end = _gif_block_end(source, position)
         if end is None:  # the trailer (0x3B), or data after the last image that readers ignore: keep it as it is
-            output += source[position:]
+            output.extend(source[position:])
             return
         # An extension's label follows its 0x21 introducer; 0xFE is a comment
         if source[position : position + 2] != b"\x21\xfe":
-            output += source[position:end]
+            output.extend(source[position:end])
         position = end
-    output += b"\x3b"  # a GIF that ended without its trailer gets one
+    output.extend(b"\x3b")  # a GIF that ended without its trailer gets one
 
 
 def _gif_block_end(source: bytes, position: int) -> int | None:
@@ -1808,10 +1803,11 @@ def _bullet_tags(text: str) -> list[str] | None | object:
     return _list_tags(re.findall(r"^[ \t]*(?:[-•★●]|\*(?=[ \t]))[ \t]*(\S.*)", text, re.MULTILINE))
 
 
-def _numbered_tags(text: str) -> list[str] | None | object:
+def _numbered_tags(raw_output: str) -> list[str] | None | object:
     """Pattern 3: numbered lists like "1. tag" (same rule as bullets)."""
 
-    return _list_tags(re.findall(r"(?<!\d)\d+\.\s+(.+)", text))
+    numbered = re.findall(r"(?<!\d)\d+\.\s+(.+)", raw_output)
+    return _list_tags(numbered)
 
 
 def _list_tags(items: list[str]) -> list[str] | None | object:
@@ -1891,9 +1887,9 @@ def normalize_tags(tags: list[str], min_count: int = MIN_TAGS, max_count: int = 
 
     # Strip, lowercase, drop empty and sentence-length entries, then duplicates (dict keeps the first one's place)
     stripped = (tag.strip().lower() for tag in tags)
-    normalized = list(dict.fromkeys(tag for tag in stripped if tag and len(tag) <= MAX_TAG_LENGTH))
-    # Trim to max_count; fewer than min_count is no answer (the caller decides how to handle it)
-    return normalized[:max_count] if len(normalized) >= min_count or len(normalized) > max_count else None
+    normalized = list(dict.fromkeys(tag for tag in stripped if tag and len(tag) <= MAX_TAG_LENGTH))[:max_count]
+    # Fewer than min_count is no answer (the caller decides how to handle it)
+    return normalized if len(normalized) >= min_count else None
 
 
 def _contains_marker(value: object) -> bool:
@@ -2630,8 +2626,14 @@ def main(argv: list[str] | None = None) -> int:
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="replace")
 
-    image_files = _prepare_run(args)
-    return 1 if image_files is None else _run(args, image_files)
+    try:
+        image_files = _prepare_run(args)
+        return 1 if image_files is None else _run(args, image_files)
+    # Also during the image search, which can take a while with -r
+    except KeyboardInterrupt:
+        logger.info("Interrupted by Ctrl+C")
+        print("Interrupted.")
+        return 130
 
 
 def _prepare_run(args: argparse.Namespace) -> dict[Path, os.stat_result] | None:
@@ -2688,10 +2690,6 @@ def _run(args: argparse.Namespace, image_files: dict[Path, os.stat_result]) -> i
     except (_ServerCheckError, _PromptError) as e:
         print(f"Error: {_shown(str(e))}")
         return 1
-    except KeyboardInterrupt:
-        logger.info("Interrupted by Ctrl+C")
-        print("Interrupted.")
-        return 130
     return 0
 
 
