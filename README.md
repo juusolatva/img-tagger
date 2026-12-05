@@ -6,7 +6,6 @@
 [![CodeScene Average Code Health](https://codescene.io/projects/88705/status-badges/average-code-health)](https://codescene.io/projects/88705)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![Python](https://img.shields.io/badge/python-3.13%20%7C%203.14-blue)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/github/license/juusolatva/img_tagger)](LICENSE)
 
 A Python script that tags every **JPEG**, **WebP**, **PNG** and **GIF** in a folder (optionally with its subfolders). It sends each image to a vision-language model running in **Ollama** or **LM Studio**, on your own computer or another machine in your network, and writes the returned tags into the image's own metadata (EXIF and XMP, or the comment for GIFs), so they travel with the file.
 
