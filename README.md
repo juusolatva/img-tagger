@@ -3,6 +3,7 @@
 [![CI](https://github.com/juusolatva/img_tagger/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/juusolatva/img_tagger/actions/workflows/ci.yml)
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=juusolatva_img_tagger&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=juusolatva_img_tagger)
 [![Coverage](https://sonarcloud.io/api/project_badges/measure?project=juusolatva_img_tagger&metric=coverage)](https://sonarcloud.io/summary/new_code?id=juusolatva_img_tagger)
+[![CodeScene Average Code Health](https://codescene.io/projects/88705/status-badges/average-code-health)](https://codescene.io/projects/88705)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![Python](https://img.shields.io/badge/python-3.13%20%7C%203.14-blue)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/github/license/juusolatva/img_tagger)](LICENSE)
