@@ -73,6 +73,7 @@ SERVER_CHECK_TIMEOUT = 10.0
 # Ollama naming; LM Studio ids differ (e.g. qwen/qwen3-vl-8b), so pass --model there
 DEFAULT_MODEL = "qwen3-vl:8b"
 DEFAULT_HOSTS = {"ollama": "http://localhost:11434", "lm-studio": "http://localhost:1234"}
+BACKEND_NAMES = {"ollama": "Ollama", "lm-studio": "LM Studio"}
 # Pixel budget (megapixels) for the copy sent to the model. Measured with Qwen3-VL 4B: ~1 MP still
 # reads small diagram labels, Ollama enlarges anything smaller to ~1,200 tokens anyway, and a 12 MP
 # photo took 6x longer than its 1 MP copy for the same tags.
@@ -140,7 +141,7 @@ def setup_logging(log_path: str | None) -> None:
     for old in [h for h in root.handlers if isinstance(h, _LogHandler)]:
         root.removeHandler(old)
         old.close()
-    # INFO for other libraries keeps httpx's request lines but drops Pillow's per-chunk DEBUG noise. As a
+    # INFO for other libraries keeps the HTTP client's request lines but drops Pillow's per-chunk DEBUG noise. As a
     # filter on our handler, not the root level, which is only raised to INFO, never lowered from a more
     # verbose level an embedding application set for its own handlers.
     handler.addFilter(lambda record: record.levelno >= logging.INFO or record.name.startswith(logger.name))
@@ -173,20 +174,9 @@ def _open_log(path: Path) -> TextIO:
     else planted, e.g. in /tmp, would receive the raw model replies).
     """
 
-    if os.name == "nt":
-        # A new log gets a private DACL instead of the folder's inherited one (which may let others read it)
-        access = _Win.FILE_APPEND_DATA | _Win.READ_CONTROL
-        fd = _win_open(path, access, _Win.SHARE_ALL, _Win.OPEN_ALWAYS, security=_windows_private_security())
-    else:
-        # O_NONBLOCK: opening a FIFO fails (ENXIO) instead of waiting for a reader
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-        fd = os.open(path, flags, 0o600)  # private: the log holds raw model replies and file paths
+    fd = _open_log_fd(path)
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & _Win.ATTRIBUTE_REPARSE_POINT:
-            raise OSError(errno.EINVAL, "The log file must be a regular file", str(path))
-        if not _owned_by_current_user(fd, info):
-            raise OSError(errno.EPERM, "The log file must belong to the current user", str(path))
+        _check_log_file(fd, path)
         if os.name != "nt":
             os.set_blocking(fd, True)
         # backslashreplace like logging's own FileHandler: non-UTF-8 POSIX file names arrive as lone surrogates
@@ -194,6 +184,34 @@ def _open_log(path: Path) -> TextIO:
     except BaseException:
         os.close(fd)
         raise
+
+
+def _open_log_fd(path: Path) -> int:
+    """Opens the log for appending without following a link at the leaf; a new log is private to this user."""
+
+    if os.name == "nt":
+        # A new log gets a private DACL instead of the folder's inherited one (which may let others read it)
+        access = _Win.FILE_APPEND_DATA | _Win.READ_CONTROL
+        return _win_open(path, access, _Win.SHARE_ALL, _Win.OPEN_ALWAYS, security=_windows_private_security())
+    # O_NONBLOCK: opening a FIFO fails (ENXIO) instead of waiting for a reader
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    return os.open(path, flags, 0o600)  # private: the log holds raw model replies and file paths
+
+
+def _check_log_file(fd: int, path: Path) -> None:
+    """Refuses an opened log that isn't a regular file or doesn't belong to this user."""
+
+    info = os.fstat(fd)
+    if not _is_regular_file(info):
+        raise OSError(errno.EINVAL, "The log file must be a regular file", str(path))
+    if not _owned_by_current_user(fd, info):
+        raise OSError(errno.EPERM, "The log file must belong to the current user", str(path))
+
+
+def _is_regular_file(info: os.stat_result) -> bool:
+    """Whether an opened file is a regular file, and on Windows not a reparse point."""
+
+    return stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & _Win.ATTRIBUTE_REPARSE_POINT
 
 
 def _owned_by_current_user(fd: int, info: os.stat_result) -> bool:
@@ -348,16 +366,27 @@ def _wait_for_quit_posix(stop_event: threading.Event, idle_sleep: float = 0.0) -
         if _in_background(fd):
             time.sleep(0.1)
             continue
-        # select waits up to 0.1 seconds for input
-        if select.select([fd], [], [], 0.1)[0]:
-            data = os.read(fd, 1024)
-            if not data:  # EOF reached (detached terminal / closed stdin)
-                logger.debug("Stdin EOF reached; exiting Q monitor thread.")
-                return
-            if b"q" in data.lower():
-                stop_event.set()
-                return
+        if _read_quit_key(fd, stop_event):
+            return
         time.sleep(idle_sleep)
+
+
+def _read_quit_key(fd: int, stop_event: threading.Event) -> bool:
+    """
+    Waits up to 0.1 seconds for input and sets stop_event if it holds a 'q'. Returns True when the
+    listener should end: 'q' was pressed or stdin reached EOF.
+    """
+
+    if not select.select([fd], [], [], 0.1)[0]:
+        return False
+    data = os.read(fd, 1024)
+    if not data:  # EOF reached (detached terminal / closed stdin)
+        logger.debug("Stdin EOF reached; exiting Q monitor thread.")
+        return True
+    if b"q" in data.lower():
+        stop_event.set()
+        return True
+    return False
 
 
 class _UnsafeImagePath(OSError):
@@ -504,19 +533,7 @@ def _pin_windows_directory(path: Path) -> int:
     be renamed and replaced by a junction between later opens (audit finding 5).
     """
 
-    def open_with(access: int) -> int:
-        flags = _Win.FLAG_BACKUP_SEMANTICS
-        return _win_open(path, access | _Win.FILE_READ_ATTRIBUTES, _Win.SHARE_READ_WRITE, _Win.OPEN_EXISTING, flags)
-
-    try:
-        fd = open_with(_Win.FILE_TRAVERSE)
-    except PermissionError:
-        try:
-            fd = open_with(_Win.FILE_LIST_DIRECTORY)
-        except PermissionError as error:
-            raise _UnsafeImagePath(
-                f"Image folder grants neither traverse nor list access, so it can't be held open: {path}"
-            ) from error
+    fd = _open_pinnable_directory(path)
     try:
         info = os.fstat(fd)
         if info.st_file_attributes & _Win.ATTRIBUTE_REPARSE_POINT or not stat.S_ISDIR(info.st_mode):
@@ -525,6 +542,25 @@ def _pin_windows_directory(path: Path) -> int:
         os.close(fd)
         raise
     return fd
+
+
+def _open_pinnable_directory(path: Path) -> int:
+    """Opens a directory with traverse access, else list access, and no delete sharing (see _pin_windows_directory())."""
+
+    def open_with(access: int) -> int:
+        flags = _Win.FLAG_BACKUP_SEMANTICS
+        return _win_open(path, access | _Win.FILE_READ_ATTRIBUTES, _Win.SHARE_READ_WRITE, _Win.OPEN_EXISTING, flags)
+
+    try:
+        return open_with(_Win.FILE_TRAVERSE)
+    except PermissionError:
+        pass
+    try:
+        return open_with(_Win.FILE_LIST_DIRECTORY)
+    except PermissionError as error:
+        raise _UnsafeImagePath(
+            f"Image folder grants neither traverse nor list access, so it can't be held open: {path}"
+        ) from error
 
 
 def _windows_security(fd: int) -> bytes:
@@ -744,25 +780,35 @@ def _file_attributes(fd: int) -> dict[str, bytes]:
     """
     if os.name == "nt":
         return {_Win.SECURITY_KEY: _windows_security(fd)} if _windows_persistent_acls(fd) else {}
+    kept = filter(_kept_xattr, _xattr_names(fd))
+    return {name: value for name in kept if (value := _read_xattr(fd, name)) is not None}
+
+
+def _xattr_names(fd: int) -> list[str]:
+    """The file's extended attribute names: none where the platform or the file system has no xattrs."""
+
     if not hasattr(os, "listxattr"):
-        return {}
+        return []
     try:
-        names = os.listxattr(fd)
+        return os.listxattr(fd)
     except OSError as error:
         if error.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP}:
             raise
-        return {}
-    attributes = {}
-    for name in filter(_kept_xattr, names):
-        try:
-            attributes[name] = os.getxattr(fd, name)
-        except OSError as error:
-            # The ACL decides who may read the image: fail closed unless it has just been removed (ENODATA).
-            # Other attributes are best effort, e.g. one removed meanwhile or one this user may not read.
-            if name == ACL_XATTR and error.errno != errno.ENODATA:
-                raise
-            logger.debug(f"Could not read extended attribute {name}: {error}")
-    return attributes
+        return []
+
+
+def _read_xattr(fd: int, name: str) -> bytes | None:
+    """An extended attribute's value; None if a best-effort one can't be read."""
+
+    try:
+        return os.getxattr(fd, name)
+    except OSError as error:
+        # The ACL decides who may read the image: fail closed unless it has just been removed (ENODATA).
+        # Other attributes are best effort, e.g. one removed meanwhile or one this user may not read.
+        if name == ACL_XATTR and error.errno != errno.ENODATA:
+            raise
+        logger.debug(f"Could not read extended attribute {name}: {error}")
+        return None
 
 
 def _kept_xattr(name: str) -> bool:
@@ -855,23 +901,40 @@ def _source_bytes(
     lstat from _find_images()), refuse a different file now at that path: someone allowed to
     rename folders above it could otherwise swap in another collection between discovery and here.
     """
-    if parent_fd is None:
-        fd = _win_open(path, _Win.GENERIC_READ, _Win.SHARE_ALL, _Win.OPEN_EXISTING)
-    else:
-        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(path.name, flags, dir_fd=parent_fd)
-    with os.fdopen(fd, "rb") as source:
+    with os.fdopen(_open_source(path, parent_fd), "rb") as source:
         info = os.fstat(source.fileno())
-        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & _Win.ATTRIBUTE_REPARSE_POINT:
-            raise _UnsafeImagePath("Image input must be a regular file")
-        if found is not None and not os.path.samestat(info, found):
-            raise _UnsafeImagePath(f"File changed since it was found: {path.name}")
+        _check_source(path, info, found)
         if parent_fd is not None:
             os.set_blocking(source.fileno(), True)  # O_NONBLOCK was only for refusing FIFOs at open
-        # Checked before and while reading, so a file that grows meanwhile is bounded too
-        if info.st_size > MAX_IMAGE_BYTES or len(data := source.read(MAX_IMAGE_BYTES + 1)) > MAX_IMAGE_BYTES:
-            raise OSError(errno.EFBIG, f"Image is larger than {MAX_IMAGE_BYTES // 2**20} MiB", path.name)
+        data = _read_bounded(source, info, path)
         return data, info, _file_attributes(source.fileno()) if permissions else {}
+
+
+def _open_source(path: Path, parent_fd: int | None) -> int:
+    """Opens the image for reading without following a link at the leaf (POSIX: relative to parent_fd)."""
+
+    if parent_fd is None:
+        return _win_open(path, _Win.GENERIC_READ, _Win.SHARE_ALL, _Win.OPEN_EXISTING)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    return os.open(path.name, flags, dir_fd=parent_fd)
+
+
+def _check_source(path: Path, info: os.stat_result, found: os.stat_result | None) -> None:
+    """Refuses an opened source that isn't a regular file, or isn't the file found at discovery (found)."""
+
+    if not _is_regular_file(info):
+        raise _UnsafeImagePath("Image input must be a regular file")
+    if found is not None and not os.path.samestat(info, found):
+        raise _UnsafeImagePath(f"File changed since it was found: {path.name}")
+
+
+def _read_bounded(source: BinaryIO, info: os.stat_result, path: Path) -> bytes:
+    """Reads the whole source, refusing one over MAX_IMAGE_BYTES."""
+
+    # Checked before and while reading, so a file that grows meanwhile is bounded too
+    if info.st_size > MAX_IMAGE_BYTES or len(data := source.read(MAX_IMAGE_BYTES + 1)) > MAX_IMAGE_BYTES:
+        raise OSError(errno.EFBIG, f"Image is larger than {MAX_IMAGE_BYTES // 2**20} MiB", path.name)
+    return data
 
 
 def _read_image_snapshot(path: Path | str, found: os.stat_result | None = None) -> tuple[bytes, os.stat_result]:
@@ -896,6 +959,15 @@ def _same_version(current: os.stat_result, expected: os.stat_result) -> bool:
         and current.st_size == expected.st_size
         and current.st_mtime_ns == expected.st_mtime_ns
     )
+
+
+@dataclass(frozen=True)
+class ImageSnapshot:
+    """One guarded read of an image (_read_image_snapshot()) that tagging works from."""
+
+    data: bytes = field(repr=False)
+    info: os.stat_result  # of the file the bytes came from (see _same_version())
+    fmt: str  # Pillow-detected (get_image_format())
 
 
 class _ImageTooLarge(ValueError):
@@ -943,18 +1015,14 @@ def _image_edit(
     """
     with _image_parent(Path(image_path)) as (path, parent_fd):
         data, original, attributes = _source_bytes(path, parent_fd, permissions=True, found=found)
-        if expected is not None and not _same_version(original, expected):
-            raise _UnsafeImagePath(f"File changed during processing: {path.name}")
+        _refuse_changed_source(original, expected, path.name)
         fd, temporary = _create_image_temp(path.parent, parent_fd, attributes.get(_Win.SECURITY_KEY))
         try:
             with _temp_file_object(fd, temporary, parent_fd) as output:
                 try:
                     temp_stat = os.fstat(output.fileno())
                     # Before the first byte is written: EFS protects only the file itself, not its replacement
-                    if _efs_encrypted(original) and not _efs_encrypted(temp_stat):
-                        raise _UnsafeImagePath(
-                            f"Encrypted (EFS) image would be replaced by an unencrypted file: {path.name}"
-                        )
+                    _refuse_unencrypted_temp(original, temp_stat, path.name)
                     yield data, output
                     output.flush()
                     _apply_permissions(output, original, attributes, path.name)
@@ -975,6 +1043,20 @@ def _image_edit(
             if parent_fd is not None:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(temporary.name, dir_fd=parent_fd)
+
+
+def _refuse_changed_source(original: os.stat_result, expected: os.stat_result | None, name: str) -> None:
+    """Refuses a source that is no longer the earlier snapshot (expected, if given) the edit is based on."""
+
+    if expected is not None and not _same_version(original, expected):
+        raise _UnsafeImagePath(f"File changed during processing: {name}")
+
+
+def _refuse_unencrypted_temp(original: os.stat_result, temp_stat: os.stat_result, name: str) -> None:
+    """Refuses to replace an encrypted (EFS) image with an unencrypted temporary."""
+
+    if _efs_encrypted(original) and not _efs_encrypted(temp_stat):
+        raise _UnsafeImagePath(f"Encrypted (EFS) image would be replaced by an unencrypted file: {name}")
 
 
 def _temp_file_object(fd: int, temporary: Path, parent_fd: int | None) -> BinaryIO:
@@ -1233,26 +1315,43 @@ def _set_gif_comment(source: bytes, comment: str) -> bytes:
     output = bytearray(source[:header_end])
     if comment:
         output[:6] = b"GIF89a"  # comment extensions are a GIF89a feature
-        data = comment.encode("utf-8")
-        output += b"\x21\xfe"
-        for offset in range(0, len(data), 255):
-            chunk = data[offset : offset + 255]
-            output += bytes([len(chunk)]) + chunk
-        output += b"\x00"
-    position = header_end
+        output += _gif_comment_block(comment)
+    _append_blocks_without_comments(output, source, header_end)
+    return bytes(output)
+
+
+def _gif_comment_block(comment: str) -> bytes:
+    """A comment extension holding comment as UTF-8, in data sub-blocks of at most 255 bytes."""
+
+    data = comment.encode("utf-8")
+    chunks = (data[offset : offset + 255] for offset in range(0, len(data), 255))
+    return b"\x21\xfe" + b"".join(bytes([len(chunk)]) + chunk for chunk in chunks) + b"\x00"
+
+
+def _append_blocks_without_comments(output: bytearray, source: bytes, position: int) -> None:
+    """Appends the blocks from position on without comment extensions, ending with the trailer (added if missing)."""
+
     while position < len(source):
-        block = source[position]
-        if block == 0x21:  # extension: label, then data sub-blocks
-            end = _gif_sub_blocks_end(source, position + 2)
-            if _gif_byte(source, position + 1) != 0xFE:
-                output += source[position:end]
-        elif block == 0x2C:  # image: descriptor, local color table, LZW code size, data sub-blocks
-            end = _gif_sub_blocks_end(source, position + 11 + _gif_color_table_size(source, position + 9))
+        end = _gif_block_end(source, position)
+        if end is None:  # the trailer (0x3B), or data after the last image that readers ignore: keep it as it is
+            output += source[position:]
+            return
+        # An extension's label follows its 0x21 introducer; 0xFE is a comment
+        if source[position : position + 2] != b"\x21\xfe":
             output += source[position:end]
-        else:  # the trailer (0x3B), or data after the last image that readers ignore: keep it as it is
-            return bytes(output + source[position:])
         position = end
-    return bytes(output + b"\x3b")  # a GIF that ended without its trailer gets one
+    output += b"\x3b"  # a GIF that ended without its trailer gets one
+
+
+def _gif_block_end(source: bytes, position: int) -> int | None:
+    """The offset after the extension or image block at position, or None for the trailer or other data."""
+
+    block = source[position]
+    if block == 0x21:  # extension: label, then data sub-blocks
+        return _gif_sub_blocks_end(source, position + 2)
+    if block == 0x2C:  # image: descriptor, local color table, LZW code size, data sub-blocks
+        return _gif_sub_blocks_end(source, position + 11 + _gif_color_table_size(source, position + 9))
+    return None
 
 
 def _gif_color_table_size(data: bytes, packed_at: int) -> int:
@@ -1275,11 +1374,7 @@ def _gif_byte(data: bytes, position: int) -> int:
 
 
 def tag_image(
-    image_path: str,
-    tags_list: list[str],
-    fmt: str | None = None,
-    expected: os.stat_result | None = None,
-    label: str | None = None,
+    image_path: str, tags_list: list[str], snapshot: ImageSnapshot | None = None, label: str | None = None
 ) -> None:
     """
     Embeds a list of tags into an image's metadata.
@@ -1290,28 +1385,31 @@ def tag_image(
     Args:
         image_path: The filesystem path to the image file.
         tags_list: A list of strings representing the tags to embed.
-        fmt: The image format (e.g., 'JPEG'). If None, it will be determined from the file.
-        expected: The stat of the snapshot the tags describe (_read_image_snapshot()); if the file
-            was replaced or modified since then, tagging fails instead of mislabeling the new content.
+        snapshot: The read the tags describe (its format is used); if the file was replaced or modified
+            since then, tagging fails instead of mislabeling the new content. None reads the format from the file.
         label: How warnings name the image (default its file name).
     """
 
-    img_path = Path(image_path)
-    if fmt is None:
-        fmt = get_image_format(img_path)
-
-    if fmt is None:
-        raise RuntimeError(f"Could not determine format for {image_path}")
-
+    fmt = _taggable_format(image_path, snapshot)
+    expected = None if snapshot is None else snapshot.info
     try:
-        if fmt in PYEXIV2_FORMATS:
-            write_metadata(image_path, tags_list, expected, label)
-        elif fmt == "GIF":
+        if fmt == "GIF":
             write_gif_tags(image_path, tags_list, expected)
         else:
-            raise ValueError(f"Unsupported file format: {fmt}")
+            write_metadata(image_path, tags_list, expected, label)
     except Exception as e:
         raise RuntimeError(f"Tagging failed for {image_path}: {e}") from e
+
+
+def _taggable_format(image_path: str, snapshot: ImageSnapshot | None) -> str:
+    """The snapshot's format, else the file's; RuntimeError if it can't be determined or isn't taggable."""
+
+    fmt = get_image_format(Path(image_path)) if snapshot is None else snapshot.fmt
+    if fmt is None:
+        raise RuntimeError(f"Could not determine format for {image_path}")
+    if fmt not in TAGGABLE_FORMATS:
+        raise RuntimeError(f"Tagging failed for {image_path}: Unsupported file format: {fmt}")
+    return fmt
 
 
 def _clear_all(img: Any) -> None:
@@ -1497,84 +1595,47 @@ def _reduced(img: Image.Image, budget: float) -> Image.Image:
     return reduced
 
 
-def get_tags_ollama(
-    client: Any,
-    model: str,
-    img_path: Path,
-    prompt: str,
-    max_megapixels: float = DEFAULT_MAX_MEGAPIXELS,
-    *,
-    data: bytes | None = None,
-    label: str | None = None,
-) -> str:
+@dataclass(frozen=True)
+class TagJob:
+    """The settings every image of one tagging run shares (see process_single_image())."""
+
+    client: Any  # from _create_client()
+    backend: str  # 'ollama' or 'lm-studio'
+    model: str
+    prompt: str
+    stop_event: threading.Event = field(default_factory=threading.Event)  # set by Q or Ctrl+C
+    max_megapixels: float = DEFAULT_MAX_MEGAPIXELS  # budget for the copy sent (see _model_image(); 0: the original)
+
+
+def get_tags(job: TagJob, img_path: Path, data: bytes | None = None, label: str | None = None) -> str:
     """
-    Sends an image and prompt to an Ollama server for tag generation.
+    Sends an image and the prompt to the server's OpenAI-compatible chat endpoint, which Ollama and
+    LM Studio both serve at <host>/v1, as a base64 data URL.
 
     Args:
-        client: The Ollama client instance.
-        model: The identifier for the model to use (e.g., 'qwen3-vl:8b').
+        job: The run's client, backend, model, prompt and pixel budget.
         img_path: The path to the image file.
-        prompt: The prompt instructions for generating tags.
-        max_megapixels: Pixel budget for the copy sent (see _model_image(); 0 sends the original).
         data: An already read snapshot of the image (_read_image_snapshot()); read from img_path if None.
         label: How warnings name the image (default its file name).
 
     Returns:
-        A string containing the generated tags from the model response.
+        The reply text ("" if the reply had none).
     """
 
-    logger.debug(f"Requesting tags from Ollama ({model}) for {img_path}")
-    data, _ = _model_image(
-        _read_image_bytes(img_path) if data is None else data, max_megapixels, label or Path(img_path).name
-    )
-    response = client.chat(
-        model=model,
-        messages=[{"role": "user", "content": prompt, "images": [data]}],
-    )
-    content = response.message.content
-    logger.debug(f"Raw Ollama response for {img_path}: {_log_excerpt(content)}")
-    return content or ""
-
-
-def get_tags_lm_studio(
-    client: Any,
-    model: str,
-    img_path: Path,
-    prompt: str,
-    max_megapixels: float = DEFAULT_MAX_MEGAPIXELS,
-    *,
-    data: bytes | None = None,
-    label: str | None = None,
-) -> str:
-    """
-    Encodes the image to base64 and sends a request to an LM Studio server.
-
-    Args:
-        client: The OpenAI-compatible client instance (e.g., LM Studio).
-        model: The model identifier to use.
-        img_path: The path to the image file.
-        prompt: The text prompt for generating tags.
-        max_megapixels: Pixel budget for the copy sent (see _model_image(); 0 sends the original).
-        data: An already read snapshot of the image (_read_image_snapshot()); read from img_path if None.
-        label: How warnings name the image (default its file name).
-
-    Returns:
-        A string containing the generated tags from the response content.
-    """
-
-    logger.debug(f"Requesting tags from LM Studio ({model}) for {img_path}")
+    server = BACKEND_NAMES[job.backend]
+    logger.debug(f"Requesting tags from {server} ({job.model}) for {img_path}")
     data, mime_type = _model_image(
-        _read_image_bytes(img_path) if data is None else data, max_megapixels, label or Path(img_path).name
+        _read_image_bytes(img_path) if data is None else data, job.max_megapixels, label or Path(img_path).name
     )
     base64_image = base64.b64encode(data).decode("utf-8")
 
-    response = client.chat.completions.create(
-        model=model,
+    response = job.client.chat.completions.create(
+        model=job.model,
         messages=[
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": prompt},
+                    {"type": "text", "text": job.prompt},
                     {
                         "type": "image_url",
                         "image_url": {"url": f"data:{mime_type};base64,{base64_image}"},
@@ -1585,7 +1646,7 @@ def get_tags_lm_studio(
     )
     # An OpenAI-compatible server may answer with no choices at all
     content = response.choices[0].message.content if response.choices else None
-    logger.debug(f"Raw LM Studio response for {img_path}: {_log_excerpt(content)}")
+    logger.debug(f"Raw {server} response for {img_path}: {_log_excerpt(content)}")
     return content or ""
 
 
@@ -1628,17 +1689,31 @@ def _json_list(raw_output: str) -> list | None:
 def _json_lists(raw_output: str) -> Generator[list]:
     """
     The whole reply if it is a JSON list, then the lists embedded in it that open with a string, also
-    inside a list ([["tag", ...]]): prose brackets such as "[1]" aren't tried. Stops once the attempts
-    have scanned JSON_SCAN_BUDGET_FACTOR times the reply's length, or after MAX_JSON_FAILURES failures.
+    inside a list ([["tag", ...]]): prose brackets such as "[1]" aren't tried.
     """
+
+    whole = _whole_json_list(raw_output)
+    if whole is not None:
+        yield whole
+    yield from _embedded_json_lists(raw_output)
+
+
+def _whole_json_list(raw_output: str) -> list | None:
+    """The reply parsed as JSON if it is a list, else None."""
 
     try:
         parsed = json.loads(raw_output)
     except (ValueError, RecursionError):
-        pass
-    else:
-        if isinstance(parsed, list):
-            yield parsed
+        return None
+    return parsed if isinstance(parsed, list) else None
+
+
+def _embedded_json_lists(raw_output: str) -> Generator[list]:
+    """
+    The lists embedded in the reply that open with a string. Stops once the attempts have scanned
+    JSON_SCAN_BUDGET_FACTOR times the reply's length, or after MAX_JSON_FAILURES failures.
+    """
+
     decoder = json.JSONDecoder()
     budget = JSON_SCAN_BUDGET_FACTOR * len(raw_output)
     failures = 0
@@ -1664,9 +1739,9 @@ def _json_lists(raw_output: str) -> Generator[list]:
 def parse_model_output(raw_output: str | None) -> list[str] | None:
     """Parse model output and extract tags robustly with normalization.
 
-    Tries multiple patterns (JSON, bullet points, intro text, comma-separated)
-    to handle various LLM output styles. Returns None if parsing fails or
-    insufficient tags are extracted.
+    Tries multiple patterns (JSON, bullet points, numbered lists, intro text, comma-separated)
+    to handle various LLM output styles. The first pattern that matches decides: its result is
+    returned even when it is None. Returns None if parsing fails or insufficient tags are extracted.
 
     Args:
         raw_output: The raw string output from the LLM (None when the reply had no content).
@@ -1675,9 +1750,25 @@ def parse_model_output(raw_output: str | None) -> list[str] | None:
         A list of normalized tags, or None if no valid tags could be extracted.
     """
 
+    answer = _answer_text(raw_output)
+    if answer is None:
+        return None
+    for pattern in (_json_tags, _bullet_tags, _numbered_tags, _intro_tags):
+        tags = pattern(answer)
+        if tags is not _NO_MATCH:
+            return tags
+    return _comma_tags(answer)
+
+
+# What a reply pattern returns when it doesn't apply, so parse_model_output() tries the next one
+_NO_MATCH = object()
+
+
+def _answer_text(raw_output: str | None) -> str | None:
+    """The reply without reasoning and code fences, or None if it holds no answer (empty, cut off, a refusal)."""
+
     if not raw_output:
         return None
-
     # Thinking models (e.g. qwen3, deepseek-r1) may emit <think>...</think> reasoning before the answer.
     # Reasoning that never closed (cut off by max_tokens) has no answer; its prose must not become tags.
     if "</think>" in raw_output:
@@ -1687,46 +1778,66 @@ def parse_model_output(raw_output: str | None) -> list[str] | None:
     # Markdown code fences around the list ("```" or "```json" lines) are not tags
     raw_output = re.sub(r"^[ \t]*```[\w-]*[ \t]*\r?$", "", raw_output, flags=re.MULTILINE)
     # A reply that opens with a refusal is no tag list, even if its commas split it into six pieces
-    if _REFUSAL.match(raw_output):
-        return None
+    return None if _REFUSAL.match(raw_output) else raw_output
 
-    # Pattern 1: JSON array ["tag1", "tag2"] - most reliable. A list with strings is the model's answer, even
-    # with too few tags: splitting its text on commas would turn '[true' or 'd]' into tags. A list without
-    # strings (e.g. an incidental [1] in prose) falls through to the text patterns.
-    parsed = _json_list(raw_output)
-    if parsed is not None:
-        # bool is an int subclass, but true/false are not tags
-        json_tags = [
-            str(x).strip().lower() for x in parsed if isinstance(x, (str, int, float)) and not isinstance(x, bool)
-        ]
-        normalized = normalize_tags(json_tags)
-        if normalized or any(isinstance(x, str) for x in parsed):
-            return normalized
 
-    # Pattern 2: Bullet points at line start (MIN_TAGS lines, or fewer lines holding comma-separated tags);
-    # hyphens inside tags are not bullets. A Markdown "*" bullet needs a space after it, so a bold
-    # "**Tags:**" line is not one.
-    bullets = re.findall(r"^[ \t]*(?:[-•★●]|\*(?=[ \t]))[ \t]*(\S.*)", raw_output, re.MULTILINE)
-    if (tags := _list_item_tags(bullets)) is not None or len(bullets) >= MIN_TAGS:
-        return tags
+def _json_tags(text: str) -> list[str] | None | object:
+    """
+    Pattern 1: a JSON array ["tag1", "tag2"], the most reliable. A list with strings is the model's
+    answer, even with too few tags: splitting its text on commas would turn '[true' or 'd]' into tags.
+    A list without strings (e.g. an incidental [1] in prose) falls through to the text patterns.
+    """
 
-    # Pattern 3: Numbered lists like "1. tag" (same rule as bullets)
-    numbered = re.findall(r"(?<!\d)\d+\.\s+(.+)", raw_output)
-    if (tags := _list_item_tags(numbered)) is not None or len(numbered) >= MIN_TAGS:
-        return tags
+    parsed = _json_list(text)
+    if parsed is None:
+        return _NO_MATCH
+    # bool is an int subclass, but true/false are not tags
+    json_tags = [str(x).strip().lower() for x in parsed if isinstance(x, (str, int, float)) and not isinstance(x, bool)]
+    normalized = normalize_tags(json_tags)
+    if normalized or any(isinstance(x, str) for x in parsed):
+        return normalized
+    return _NO_MATCH
 
-    # Pattern 4: "Here are the tags:" style intro text extraction. Needs a colon later on the same line
-    # ("tags for this image:") or a dash right after, so a list item like "text tags" doesn't count.
-    text_after_intro = re.match(
-        r".{0,40}?\b(?:tags|keywords)\b(?:[^:\n]{0,40}:|\s*-)\s*(.+)",
-        raw_output,
-        re.IGNORECASE | re.DOTALL,
-    )
-    if text_after_intro:
-        return normalize_tags(parse_text_tags(text_after_intro.group(1)))
 
-    # Fallback: comma- and/or newline-separated; a stray list marker ("- ", "2. ") is not part of the tag
-    pieces = (_LIST_MARKER.sub("", tag.strip()) for tag in re.split(r"[,\n]", raw_output))
+def _bullet_tags(text: str) -> list[str] | None | object:
+    """
+    Pattern 2: bullet points at line start; hyphens inside tags are not bullets. A Markdown "*" bullet
+    needs a space after it, so a bold "**Tags:**" line is not one.
+    """
+
+    return _list_tags(re.findall(r"^[ \t]*(?:[-•★●]|\*(?=[ \t]))[ \t]*(\S.*)", text, re.MULTILINE))
+
+
+def _numbered_tags(text: str) -> list[str] | None | object:
+    """Pattern 3: numbered lists like "1. tag" (same rule as bullets)."""
+
+    return _list_tags(re.findall(r"(?<!\d)\d+\.\s+(.+)", text))
+
+
+def _list_tags(items: list[str]) -> list[str] | None | object:
+    """
+    The tags of bullet or numbered list items if they are the answer: MIN_TAGS items, or fewer items
+    holding comma-separated tags. Otherwise _NO_MATCH.
+    """
+
+    tags = _list_item_tags(items)
+    return tags if tags is not None or len(items) >= MIN_TAGS else _NO_MATCH
+
+
+def _intro_tags(text: str) -> list[str] | None | object:
+    """
+    Pattern 4: "Here are the tags:" style intro text. Needs a colon later on the same line
+    ("tags for this image:") or a dash right after, so a list item like "text tags" doesn't count.
+    """
+
+    match = re.match(r".{0,40}?\b(?:tags|keywords)\b(?:[^:\n]{0,40}:|\s*-)\s*(.+)", text, re.IGNORECASE | re.DOTALL)
+    return normalize_tags(parse_text_tags(match.group(1))) if match else _NO_MATCH
+
+
+def _comma_tags(text: str) -> list[str] | None:
+    """Fallback: comma- and/or newline-separated; a stray list marker ("- ", "2. ") is not part of the tag."""
+
+    pieces = (_LIST_MARKER.sub("", tag.strip()) for tag in re.split(r"[,\n]", text))
     return normalize_tags([tag.strip("\"'").lower() for tag in pieces if tag])
 
 
@@ -1778,21 +1889,11 @@ def normalize_tags(tags: list[str], min_count: int = MIN_TAGS, max_count: int = 
         A list of normalized tags, or None if the count is below min_count.
     """
 
-    # Strip, lowercase, drop sentence-length entries, remove duplicates while preserving order
-    seen = set()
-    normalized = []
-    for tag in tags:
-        tag = tag.strip().lower()
-        if tag and len(tag) <= MAX_TAG_LENGTH and tag not in seen:
-            seen.add(tag)
-            normalized.append(tag)
-
-    # Enforce max_count (12) by trimming excess
-    if len(normalized) > max_count:
-        return normalized[:max_count]
-
-    # Return None if we don't meet minimum, let caller decide how to handle it
-    return normalized if len(normalized) >= min_count else None
+    # Strip, lowercase, drop empty and sentence-length entries, then duplicates (dict keeps the first one's place)
+    stripped = (tag.strip().lower() for tag in tags)
+    normalized = list(dict.fromkeys(tag for tag in stripped if tag and len(tag) <= MAX_TAG_LENGTH))
+    # Trim to max_count; fewer than min_count is no answer (the caller decides how to handle it)
+    return normalized[:max_count] if len(normalized) >= min_count or len(normalized) > max_count else None
 
 
 def _contains_marker(value: object) -> bool:
@@ -1881,26 +1982,13 @@ def is_already_processed(img_path: Path, fmt: str | None = None, data: bytes | N
 
 
 def process_single_image(
-    img_path: Path,
-    client: Any,
-    backend: str,
-    model: str,
-    prompt: str,
-    stop_event: threading.Event,
-    max_megapixels: float = DEFAULT_MAX_MEGAPIXELS,
-    found: os.stat_result | None = None,
-    label: str | None = None,
+    img_path: Path, job: TagJob, found: os.stat_result | None = None, label: str | None = None
 ) -> tuple[str, str, str, float]:
     """Handles the full pipeline for a single image: validation -> AI -> tagging.
 
     Args:
         img_path: The path to the image file to process.
-        client: The client instance for the chosen backend (Ollama or OpenAI).
-        backend: The backend type ('ollama' or 'lm-studio').
-        model: The model identifier to use.
-        prompt: The prompt instructions for tag generation.
-        stop_event: A threading.Event to monitor for user cancellation.
-        max_megapixels: Pixel budget for the copy sent to the model (0 sends the original).
+        job: The run's client, backend, model, prompt, stop event and pixel budget.
         found: The file's lstat from _find_images(); a different file at the path is refused.
         label: How the image is named in the output and the log (default its file name).
 
@@ -1911,15 +1999,28 @@ def process_single_image(
     name = label or img_path.name
 
     # After Q, queued images stop here, before anything is read: a big batch then stops promptly
-    if stop_event.is_set():
+    if job.stop_event.is_set():
         logger.info(f"Cancelled before start: {name}")
         return "CANCELLED", name, "Cancelled by user", 0
 
     logger.info(f"Processing {name}")
-    # One guarded read serves the format and skip checks and the model; tag_image() then refuses
-    # a file that no longer matches it (replaced or modified while the model was working)
+    snapshot = _tagging_snapshot(img_path, found, name)
+    if not isinstance(snapshot, ImageSnapshot):
+        return snapshot
+    return _tag_with_model(job, img_path, snapshot, name)
+
+
+def _tagging_snapshot(
+    img_path: Path, found: os.stat_result | None, name: str
+) -> ImageSnapshot | tuple[str, str, str, float]:
+    """
+    Reads the image once for the format and skip checks and the model; returns the snapshot, or the
+    result of an image that fails or is skipped before any model call. tag_image() later refuses a file
+    that no longer matches the snapshot (replaced or modified while the model was working).
+    """
+
     try:
-        data, snapshot = _read_image_snapshot(img_path, found)
+        data, info = _read_image_snapshot(img_path, found)
     except OSError as e:  # e.g. a folder writable by others, a symlinked folder or no read permission
         logger.warning(f"Failed: could not read {name}: {e}")
         return "FAILED", name, f"Could not read image: {e}", 0
@@ -1931,43 +2032,36 @@ def process_single_image(
         # e.g. a BMP named .jpg or an MPO (multi-picture) JPEG: fail before asking the model
         logger.warning(f"Failed: {name} has unsupported format {fmt}")
         return "FAILED", name, f"Unsupported file format: {fmt}", 0
-
-    # Skip check
     if is_already_processed(img_path, fmt, data):
         logger.info(f"Skipping already processed image: {name}")
         return "SKIPPED", name, "Skipped: Already Tagged", 0
+    return ImageSnapshot(data, info, fmt)
 
-    start = time.monotonic()  # Start timing the actual processing
+
+def _tag_with_model(job: TagJob, img_path: Path, snapshot: ImageSnapshot, name: str) -> tuple[str, str, str, float]:
+    """Asks the model for tags and writes them; the duration covers the model call and the write."""
+
+    start = time.monotonic()
     try:
-        get_tags = get_tags_ollama if backend == "ollama" else get_tags_lm_studio
-        raw_output = get_tags(client, model, img_path, prompt, max_megapixels, data=data, label=name)
-
-        # Parse model output robustly (handles JSON, bullets, intro text, or comma-separated)
-        parsed_tags = parse_model_output(raw_output)
-
+        # Handles JSON, bullets, numbered lists, intro text or comma-separated replies
+        parsed_tags = parse_model_output(get_tags(job, img_path, snapshot.data, name))
         if not parsed_tags:
             logger.warning(
                 f"Failed to extract valid tags from model response for {name} after {time.monotonic() - start:.1f}s"
             )
-            return (
-                "FAILED",
-                name,
-                "Invalid or insufficient tags returned from model",
-                time.monotonic() - start,
-            )
-
-        tag_image(str(img_path), parsed_tags, fmt=fmt, expected=snapshot, label=name)
+            return _result("FAILED", name, "Invalid or insufficient tags returned from model", start)
+        tag_image(str(img_path), parsed_tags, snapshot, name)
         logger.info(f"Tagged {name} in {time.monotonic() - start:.1f}s with {parsed_tags}")
-        return (
-            "SUCCESS",
-            name,
-            f"Generated Tags: {parsed_tags}",
-            time.monotonic() - start,
-        )
-
+        return _result("SUCCESS", name, f"Generated Tags: {parsed_tags}", start)
     except Exception as e:
         logger.exception(f"Error processing {name} after {time.monotonic() - start:.1f}s")
-        return "FAILED", name, str(e), time.monotonic() - start
+        return _result("FAILED", name, str(e), start)
+
+
+def _result(status: str, name: str, message: str, start: float) -> tuple[str, str, str, float]:
+    """A process_single_image() result timed from start (a time.monotonic() value)."""
+
+    return status, name, message, time.monotonic() - start
 
 
 @dataclass
@@ -2035,15 +2129,16 @@ def _find_images(directory: str, recursive: bool) -> dict[Path, os.stat_result]:
             raise OSError(error.errno, f"Could not list the image folder: {error.strerror}", directory) from error
         files = base_path.rglob("*") if recursive else base_path.iterdir()
         # Reads revalidate ancestors and the opened leaf; this filter only avoids existing links.
-        found = {}
-        for file in files:
-            if (
-                file.suffix.lower() in IMAGE_EXTENSIONS
-                and (info := _lstat_or_none(file))
-                and stat.S_ISREG(info.st_mode)
-            ):
-                found[file] = info
-        return found
+        return {file: info for file in files if (info := _image_file_info(file))}
+
+
+def _image_file_info(file: Path) -> os.stat_result | None:
+    """The lstat of a regular file with a supported image extension, else None (links are not followed)."""
+
+    if file.suffix.lower() not in IMAGE_EXTENSIONS:
+        return None
+    info = _lstat_or_none(file)
+    return info if info is not None and stat.S_ISREG(info.st_mode) else None
 
 
 def _lstat_or_none(path: Path) -> os.stat_result | None:
@@ -2082,31 +2177,27 @@ def _load_prompt() -> str:
     return prompt
 
 
-def _create_client(backend: str, host: str, timeout: float = DEFAULT_TIMEOUT) -> Any:
+def _create_client(host: str, timeout: float = DEFAULT_TIMEOUT) -> Any:
     """
-    Builds the model client for the chosen backend.
+    Builds the client for the server's OpenAI-compatible API at <host>/v1, which Ollama and LM Studio both serve.
 
     Args:
-        backend: The backend type ('ollama' or 'lm-studio').
-        host: The endpoint URL for the chosen backend.
+        host: The server URL.
         timeout: Seconds to wait for a model reply before the request fails.
 
     Returns:
-        The ollama Client or the LM Studio OpenAI client.
+        An openai.OpenAI client.
     """
 
-    # Imported here, not at startup: --clear and --help need neither SDK, and each run only one
-    sdk = _backend_sdk(backend)
-    # Both SDKs follow redirects by default, which would let the selected server send the request
-    # (image and prompt) on to any other host this machine can reach.
-    if backend == "ollama":
-        # The ollama client adds OLLAMA_API_KEY (meant for ollama.com) to every host; strip it per request
-        return sdk.Client(host=host, timeout=timeout, follow_redirects=False, auth=_without_authorization)
-    # No retries: a timed-out request would be resent to a server still busy with it. Omit() drops the
-    # OpenAI-Organization/-Project headers the SDK would otherwise fill in from OPENAI_ORG_ID/OPENAI_PROJECT_ID.
+    # Imported here, not at startup: --clear and --help don't need it
+    sdk = _openai_sdk()
+    # No redirects: the SDK follows them by default, which would let the selected server send the request
+    # (image and prompt) on to any other host this machine can reach. No retries: a timed-out request would
+    # be resent to a server still busy with it. Omit() drops the OpenAI-Organization/-Project headers the
+    # SDK would otherwise fill in from OPENAI_ORG_ID/OPENAI_PROJECT_ID.
     return sdk.OpenAI(
         base_url=f"{host.rstrip('/')}/v1",
-        api_key="lm-studio",
+        api_key="local",  # the SDK requires one; Ollama and LM Studio ignore it
         timeout=timeout,
         max_retries=0,
         default_headers={"OpenAI-Organization": sdk.Omit(), "OpenAI-Project": sdk.Omit()},
@@ -2114,28 +2205,20 @@ def _create_client(backend: str, host: str, timeout: float = DEFAULT_TIMEOUT) ->
     )
 
 
-def _backend_sdk(backend: str) -> Any:
+def _openai_sdk() -> Any:
     """
-    Imports the client package of the backend (ollama or openai).
+    Imports the openai package, whose client talks to both backends.
 
     Raises:
         _ServerCheckError: The package is not installed.
     """
 
-    package = "ollama" if backend == "ollama" else "openai"
     try:
-        return importlib.import_module(package)
+        return importlib.import_module("openai")
     except ImportError as e:
         raise _ServerCheckError(
-            f"The {backend} backend needs the '{package}' package: python3 -m pip install -r requirements.txt ({e})"
+            f"Tagging needs the 'openai' package: python3 -m pip install -r requirements.txt ({e})"
         ) from e
-
-
-def _without_authorization(request: Any) -> Any:
-    """httpx auth hook for the ollama client: send no Authorization header to the model server."""
-
-    request.headers.pop("authorization", None)
-    return request
 
 
 class _ServerCheckError(Exception):
@@ -2146,11 +2229,9 @@ class _PromptError(Exception):
     """prompt.txt exists but can't be used."""
 
 
-def _available_models(client: Any, backend: str) -> list[str]:
-    """Returns the model names the server offers (Ollama /api/tags, LM Studio /v1/models)."""
+def _available_models(client: Any) -> list[str]:
+    """Returns the model names the server lists at /v1/models (Ollama lists the same names as /api/tags)."""
 
-    if backend == "ollama":
-        return [m.model for m in client.list().models if m.model]
     return [m.id for m in client.models.list() if m.id]
 
 
@@ -2172,39 +2253,35 @@ def _check_server(backend: str, host: str, model: str, timeout: float = DEFAULT_
         _ServerCheckError: The server could not be reached or does not list the model.
     """
 
-    label = "Ollama" if backend == "ollama" else "LM Studio"
-    _backend_sdk(backend)  # a missing package is no connection problem
+    _openai_sdk()  # a missing package is no connection problem
     try:
-        with contextlib.closing(_create_client(backend, host, min(timeout, SERVER_CHECK_TIMEOUT))) as client:
-            models = _available_models(client, backend)
+        with contextlib.closing(_create_client(host, min(timeout, SERVER_CHECK_TIMEOUT))) as client:
+            models = _available_models(client)
     except Exception as e:  # connection refused, timeout, HTTP error or an unexpected reply
         logger.exception(f"Server check failed for {host}")
-        raise _ServerCheckError(f"Could not reach the {label} server at {host}: {e}") from e
+        raise _ServerCheckError(f"Could not reach the {BACKEND_NAMES[backend]} server at {host}: {e}") from e
 
-    if any(_model_matches(name, model, backend) for name in models):
-        logger.info(f"Server check passed: {host} offers {model}")
-        return
+    if not any(_model_matches(name, model, backend) for name in models):
+        raise _missing_model_error(backend, host, model, models)
+    logger.info(f"Server check passed: {host} offers {model}")
+
+
+def _missing_model_error(backend: str, host: str, model: str, models: list[str]) -> _ServerCheckError:
+    """The error for a server that doesn't list the model, naming the models it has and how to get one."""
+
     available = ", ".join(sorted(set(models))) or "none"
     if backend == "ollama":
         hint = f"Download it with: ollama pull {model}"
     else:
         hint = "LM Studio model ids differ from Ollama names (e.g. qwen/qwen3-vl-8b); pass one with --model"
     logger.error(f"Model {model} not offered by {host}; available: {available}")
-    raise _ServerCheckError(
-        f"The {label} server at {host} has no model '{model}'. Available models: {available}. {hint}."
+    return _ServerCheckError(
+        f"The {BACKEND_NAMES[backend]} server at {host} has no model '{model}'. Available models: {available}. {hint}."
     )
 
 
 def _run_tasks(
-    image_files: Mapping[Path, os.stat_result | None],
-    client: Any,
-    backend: str,
-    model: str,
-    prompt: str,
-    max_workers: int,
-    stop_event: threading.Event,
-    max_megapixels: float = DEFAULT_MAX_MEGAPIXELS,
-    root: Path | None = None,
+    image_files: Mapping[Path, os.stat_result | None], job: TagJob, max_workers: int, root: Path | None = None
 ) -> _RunStats:
     """
     Tags image_files (path -> lstat from _find_images()) concurrently with a progress bar; returns the totals.
@@ -2219,73 +2296,64 @@ def _run_tasks(
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         try:
             future_to_image = {
-                executor.submit(
-                    process_single_image,
-                    img_path,
-                    client,
-                    backend,
-                    model,
-                    prompt,
-                    stop_event,
-                    max_megapixels,
-                    found,
-                    labels[img_path],
-                ): labels[img_path]
+                executor.submit(process_single_image, img_path, job, found, labels[img_path]): labels[img_path]
                 for img_path, found in image_files.items()
             }
-
-            _collect_results(future_to_image, stop_event, stats)
+            _ResultCollector(future_to_image, job.stop_event, stats).collect()
         except KeyboardInterrupt:  # also while submitting: queued images must be cancelled
-            stop_event.set()  # else the executor runs every queued image before it lets go
+            job.stop_event.set()  # else the executor runs every queued image before it lets go
             raise
 
     return stats
 
 
-def _collect_results(future_to_image: dict[Future, str], stop_event: threading.Event, stats: _RunStats) -> None:
+class _ResultCollector:
     """Records tasks as they finish, with a progress bar; the first Ctrl+C stops like Q (see _run_tasks())."""
 
-    pending = set(future_to_image)
-    stopped_notified = False
-    with tqdm(total=len(future_to_image), desc="Processing images") as progress:
-        while pending:
-            try:
-                stopped_notified = _record_finished(
-                    future_to_image, pending, stop_event, stats, progress, stopped_notified
-                )
-            except KeyboardInterrupt:
-                if stats.interrupted:
-                    raise
-                stats.interrupted = True
-                stop_event.set()
+    def __init__(self, future_to_image: dict[Future, str], stop_event: threading.Event, stats: _RunStats) -> None:
+        self.future_to_image = future_to_image
+        self.pending = set(future_to_image)
+        self.stop_event = stop_event
+        self.stats = stats
+        self.stop_announced = False
 
+    def collect(self) -> None:
+        """Records every task; a Ctrl+C while waiting or recording loses at most the record in progress."""
 
-def _record_finished(
-    future_to_image: dict[Future, str],
-    pending: set[Future],
-    stop_event: threading.Event,
-    stats: _RunStats,
-    progress: tqdm,
-    stopped_notified: bool,
-) -> bool:
-    """
-    Waits briefly for tasks to finish and records them, removing each from pending only as it is
-    recorded: a Ctrl+C in between leaves the rest for the next call. Returns whether the stop was announced.
-    """
+        with tqdm(total=len(self.future_to_image), desc="Processing images") as progress:
+            while self.pending:
+                try:
+                    self._record_finished(progress)
+                except KeyboardInterrupt:
+                    if self.stats.interrupted:
+                        raise
+                    self.stats.interrupted = True
+                    self.stop_event.set()
 
-    # A timeout, so Ctrl+C gets through on Windows too, where a wait without one can't be interrupted
-    done, _ = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
-    if stop_event.is_set() and not stopped_notified:
-        reason = "Ctrl+C" if stats.interrupted else "Q pressed"
+    def _record_finished(self, progress: tqdm) -> None:
+        """
+        Waits briefly for tasks to finish and records them, removing each from pending only as it is
+        recorded: a Ctrl+C in between leaves the rest for the next call.
+        """
+
+        # A timeout, so Ctrl+C gets through on Windows too, where a wait without one can't be interrupted
+        done, _ = wait(self.pending, timeout=0.5, return_when=FIRST_COMPLETED)
+        self._announce_stop()
+        for future in done:
+            self.pending.discard(future)
+            # Cancelled images don't advance the bar: after a stop it shows how far the run got, not 100%
+            if _record_result(self.stats, future, self.future_to_image[future]):
+                progress.update()
+
+    def _announce_stop(self) -> None:
+        """Says once that the run is stopping, after Q or the first Ctrl+C."""
+
+        if self.stop_announced or not self.stop_event.is_set():
+            return
+        reason = "Ctrl+C" if self.stats.interrupted else "Q pressed"
         tqdm.write(f"  [!] Stop signal received ({reason}). Finishing currently running tasks...")
         logger.info(f"Stop requested ({reason}); finishing in-flight images, cancelling queued ones")
-        stopped_notified = True
-    for future in done:
-        pending.discard(future)
-        # Cancelled images don't advance the bar: after a stop it shows how far the run got, not 100%
-        if _record_result(stats, future, future_to_image[future]):
-            progress.update()
-    return stopped_notified
+        self.stop_announced = True
 
 
 def _image_label(img_path: Path, root: Path | None) -> str:
@@ -2381,85 +2449,58 @@ def clear_directory(
     logger.info(f"Clearing finished: {len(results) - failed} cleared, {failed} failed")
 
 
-def process_directory(
-    directory: str,
-    recursive: bool = False,
-    backend: str = "ollama",
-    host: str | None = None,
-    model: str = DEFAULT_MODEL,
-    max_workers: int = 1,
-    clear: bool = False,
-    timeout: float = DEFAULT_TIMEOUT,
-    max_megapixels: float = DEFAULT_MAX_MEGAPIXELS,
-    image_files: Mapping[Path, os.stat_result] | None = None,
-) -> None:
-    """
-    Orchestrates the image tagging process (or clearing when clear=True) for a directory.
+@dataclass(frozen=True)
+class RunSettings:
+    """What process_directory() tags and how (the command-line options of a tagging run)."""
 
-    This function handles prompt loading, backend initialization (Ollama or LM Studio),
-    concurrent task distribution via ThreadPoolExecutor, and provides a real-time progress
-    bar and final summary report. When clear=True, it delegates to clear_directory().
+    directory: str
+    recursive: bool = False
+    backend: str = "ollama"  # or 'lm-studio'
+    host: str | None = None  # None: the backend's localhost URL (DEFAULT_HOSTS)
+    model: str = DEFAULT_MODEL
+    workers: int = 1  # the CLI allows 1-4
+    timeout: float = DEFAULT_TIMEOUT  # seconds for each model reply
+    max_megapixels: float = DEFAULT_MAX_MEGAPIXELS  # budget for the copy sent to the model (0: the original)
+
+    @property
+    def server(self) -> str:
+        """The server URL: host, else the backend's default (so the client never reads OLLAMA_HOST)."""
+        return self.host or DEFAULT_HOSTS[self.backend]
+
+
+def process_directory(settings: RunSettings, image_files: Mapping[Path, os.stat_result] | None = None) -> None:
+    """
+    Orchestrates the image tagging process for a directory.
+
+    This function handles prompt loading, the server check, concurrent task distribution via
+    ThreadPoolExecutor, and provides a real-time progress bar and final summary report.
 
     Args:
-        directory: The root directory to scan for images.
-        recursive: Whether to include subdirectories in the search.
-        backend: The model provider backend ('ollama' or 'lm-studio').
-        host: The endpoint URL for the chosen backend; defaults to its localhost URL (DEFAULT_HOSTS).
-        model: The specific model name/ID to use.
-        max_workers: The maximum number of concurrent threads (the CLI allows 1-4).
-        clear: If True, clears metadata and comments instead of tagging.
-        timeout: Seconds to wait for each model reply before that image fails.
-        max_megapixels: Pixel budget for the copy of each image sent to the model (0 sends the original).
+        settings: The folder, backend, model and run options.
         image_files: The _find_images() result if already searched (main() searches before opening the log).
 
     Raises:
-        _PromptError: When tagging, prompt.txt exists but can't be used.
-        _ServerCheckError: When tagging, the server could not be reached or does not list the model.
+        _PromptError: prompt.txt exists but can't be used.
+        _ServerCheckError: The server could not be reached or does not list the model.
         KeyboardInterrupt: Ctrl+C stopped the run (raised after the report).
     """
 
-    if clear:
-        clear_directory(directory, recursive, max_workers, image_files)
-        return
-
     if image_files is None:
-        image_files = _find_images(directory, recursive)
+        image_files = _find_images(settings.directory, settings.recursive)
     if not image_files:
-        print(f"No valid images found in '{directory}'.")
+        print(f"No valid images found in '{settings.directory}'.")
         return
 
-    host = host or DEFAULT_HOSTS[backend]
-    print(f"Initialized backend: {backend} | Target: {host}")
-    print(f"Found {len(image_files)} images to process. Starting...\n")
-    logger.info(
-        f"Tagging {len(image_files)} images in {directory} (recursive={recursive}) via {backend} at {host}: "
-        f"model={model}, workers={max_workers}, timeout={timeout:g}s, max_pixels={max_megapixels:g} MP"
-    )
-
+    _announce_run(settings, len(image_files))
     prompt = _load_prompt()
     logger.debug(f"Prompt: {prompt}")
-    _check_server(backend, host, model, timeout)
-    client = _create_client(backend, host, timeout)
+    _check_server(settings.backend, settings.server, settings.model, settings.timeout)
+    client = _create_client(settings.server, settings.timeout)
+    job = TagJob(client, settings.backend, settings.model, prompt, max_megapixels=settings.max_megapixels)
 
     start_time = time.monotonic()
-
-    # Concurrency and quitting
-    stop_event = threading.Event()
-    quit_thread = threading.Thread(target=listen_for_quit, args=(stop_event,), daemon=True)
-    quit_thread.start()
-
-    try:
-        print(f"Starting concurrent processing (max_workers={max_workers}).")
-        print("Press 'q' at any time to stop and see the current report.\n")
-        root = Path(directory) if recursive else None
-        stats = _run_tasks(image_files, client, backend, model, prompt, max_workers, stop_event, max_megapixels, root)
-    finally:
-        # Also stops the quit listener after a normal finish, so it restores the
-        # terminal (POSIX) and the report isn't held up waiting for it.
-        stop_event.set()
-        quit_thread.join(timeout=2)
-        client.close()
-
+    root = Path(settings.directory) if settings.recursive else None
+    stats = _run_with_quit_listener(image_files, job, settings.workers, root)
     total_seconds = time.monotonic() - start_time
     _print_report(stats, total_seconds)
     logger.info(
@@ -2467,6 +2508,37 @@ def process_directory(
     )
     if stats.interrupted:  # after the report: the caller (and a calling shell script) still sees the interruption
         raise KeyboardInterrupt
+
+
+def _announce_run(settings: RunSettings, image_count: int) -> None:
+    """Prints and logs what the run is about to do."""
+
+    print(f"Initialized backend: {settings.backend} | Target: {settings.server}")
+    print(f"Found {image_count} images to process. Starting...\n")
+    logger.info(
+        f"Tagging {image_count} images in {settings.directory} (recursive={settings.recursive}) via "
+        f"{settings.backend} at {settings.server}: model={settings.model}, workers={settings.workers}, "
+        f"timeout={settings.timeout:g}s, max_pixels={settings.max_megapixels:g} MP"
+    )
+
+
+def _run_with_quit_listener(
+    image_files: Mapping[Path, os.stat_result], job: TagJob, max_workers: int, root: Path | None
+) -> _RunStats:
+    """Runs the tasks while the Q listener watches stdin; closes the client afterwards."""
+
+    quit_thread = threading.Thread(target=listen_for_quit, args=(job.stop_event,), daemon=True)
+    quit_thread.start()
+    try:
+        print(f"Starting concurrent processing (max_workers={max_workers}).")
+        print("Press 'q' at any time to stop and see the current report.\n")
+        return _run_tasks(image_files, job, max_workers, root)
+    finally:
+        # Also stops the quit listener after a normal finish, so it restores the
+        # terminal (POSIX) and the report isn't held up waiting for it.
+        job.stop_event.set()
+        quit_thread.join(timeout=2)
+        job.client.close()
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2558,42 +2630,55 @@ def main(argv: list[str] | None = None) -> int:
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="replace")
 
+    image_files = _prepare_run(args)
+    return 1 if image_files is None else _run(args, image_files)
+
+
+def _prepare_run(args: argparse.Namespace) -> dict[Path, os.stat_result] | None:
+    """
+    Validates the arguments, finds the images and opens the log, in that order: an invalid run creates
+    no log file, and the search that refuses a folder (e.g. one writable by others) is the one the run
+    uses, so the folder can't fail a later check after the log exists. Prints the error and returns None
+    if a step fails.
+    """
+
     if log_error := _log_path_error(args.log):
         print(f"Error: {log_error}.")
-        return 1
-
-    # Before the log is opened, so an invalid run creates no log file or folders
+        return None
     if error := _argument_error(args):
         print(f"Error: {error}")
-        return 1
-
-    # Also before the log: a refused folder (e.g. writable by others) leaves no log file behind, and the
-    # search that refuses it is the one the run uses, so the folder can't fail a later check instead
+        return None
     try:
         image_files = _find_images(args.directory, args.recursive)
     except OSError as e:
         print(f"Error: {_shown(str(e))}")
-        return 1
-
+        return None
     try:
         setup_logging(args.log)
     except OSError as e:
         print(f"Error: Could not open the log file '{args.log}': {e}")
-        return 1
+        return None
+    return image_files
+
+
+def _run(args: argparse.Namespace, image_files: dict[Path, os.stat_result]) -> int:
+    """Tags or clears the images; returns the exit code (see main())."""
 
     try:
-        process_directory(
-            args.directory,
-            args.recursive,
-            args.backend,
-            args.host,
-            args.model,
-            args.workers,
-            clear=args.clear,
-            timeout=args.timeout,
-            max_megapixels=args.max_pixels,
-            image_files=image_files,
-        )
+        if args.clear:
+            clear_directory(args.directory, args.recursive, args.workers, image_files)
+        else:
+            settings = RunSettings(
+                args.directory,
+                args.recursive,
+                args.backend,
+                args.host,
+                args.model,
+                args.workers,
+                timeout=args.timeout,
+                max_megapixels=args.max_pixels,
+            )
+            process_directory(settings, image_files)
     # The folder itself, e.g. _UnsafeImagePath or no permission to list it (per-image problems are reported per image)
     except OSError as e:
         logger.exception("Refused the image folder")

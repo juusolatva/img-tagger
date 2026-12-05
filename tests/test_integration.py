@@ -15,7 +15,6 @@ Examples:
 """
 
 import shutil
-import threading
 from pathlib import Path
 
 import pytest
@@ -66,20 +65,20 @@ def backend_settings(pytestconfig: pytest.Config) -> dict:
 
 
 @pytest.fixture(scope="session")
-def client(backend_settings: dict):
-    # Same client as a real run: DEFAULT_TIMEOUT and, for LM Studio, no retries
-    client = img_tagger._create_client(backend_settings["backend"], backend_settings["host"])
-    yield client
-    client.close()
-
-
-@pytest.fixture(scope="session")
 def prompt() -> str:
     prompt_file = Path(img_tagger.__file__).parent / "prompt.txt"
     return prompt_file.read_text(encoding="utf-8").strip() if prompt_file.exists() else img_tagger.DEFAULT_PROMPT
 
 
-def test_tag_real_image(source_image: Path, tmp_path: Path, client, backend_settings: dict, prompt: str) -> None:
+@pytest.fixture(scope="session")
+def job(backend_settings: dict, prompt: str):
+    # Same client as a real run: DEFAULT_TIMEOUT and no retries
+    client = img_tagger._create_client(backend_settings["host"])
+    yield img_tagger.TagJob(client, backend_settings["backend"], backend_settings["model"], prompt)
+    client.close()
+
+
+def test_tag_real_image(source_image: Path, tmp_path: Path, job: img_tagger.TagJob) -> None:
     image = tmp_path / source_image.name
     shutil.copy2(source_image, image)
 
@@ -89,14 +88,7 @@ def test_tag_real_image(source_image: Path, tmp_path: Path, client, backend_sett
         if img_tagger.is_already_processed(image):
             pytest.skip("source image is already tagged and its tags could not be cleared")
 
-    status, _, message, duration = img_tagger.process_single_image(
-        image,
-        client,
-        backend_settings["backend"],
-        backend_settings["model"],
-        prompt,
-        threading.Event(),
-    )
+    status, _, message, duration = img_tagger.process_single_image(image, job)
     print(f"\n[{status}] {source_image.name} ({duration:.1f}s) -> {message}")
 
     assert status == "SUCCESS", message

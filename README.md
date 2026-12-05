@@ -47,7 +47,7 @@ python -m pip install -r requirements.txt
 - If PowerShell says running scripts is disabled, run `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser` once, or use Command Prompt and `.venv\Scripts\activate.bat`.
 - Activate the virtual environment again in each new terminal. There's nothing else to install: you run `img_tagger.py` from the folder.
 
-The packages are `ollama` and `openai` (the two backends), `pillow` (image formats, the copy sent to the model), `pyexiv2` (EXIF/XMP, with exiv2 built in, so no exiftool needed) and `tqdm` (progress bar). `requirements.txt` installs all of them; a run imports only the backend it uses, and `--clear` needs neither.
+The packages are `openai` (the client for both backends: Ollama and LM Studio both serve an OpenAI-compatible API), `pillow` (image formats, the copy sent to the model), `pyexiv2` (EXIF/XMP, with exiv2 built in, so no exiftool needed) and `tqdm` (progress bar). `requirements.txt` installs all of them; `--clear` doesn't need `openai`.
 
 > The examples use `python`. On Linux and macOS outside a virtual environment, use `python3`.
 
@@ -84,7 +84,7 @@ Pass `--host`. The server must accept network connections: for Ollama set `OLLAM
   python img_tagger.py path/to/images --backend lm-studio --host http://192.168.1.50:1234 --model qwen/qwen3-vl-8b
   ```
 
-img tagger talks only to the address you gave: redirects aren't followed (the request fails instead), and credentials from your environment (`OLLAMA_API_KEY`, `OPENAI_ORG_ID`/`OPENAI_PROJECT_ID`) are not sent.
+img tagger talks only to the address you gave: redirects aren't followed (the request fails instead), and credentials from your environment (`OPENAI_API_KEY`, `OPENAI_ORG_ID`/`OPENAI_PROJECT_ID`) are not sent.
 
 ## Usage
 

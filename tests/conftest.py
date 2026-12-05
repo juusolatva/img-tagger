@@ -6,6 +6,7 @@ The opt-in integration tests (see test_integration.py) are the only ones that
 need a live Ollama / LM Studio backend and real images in test_images/.
 """
 
+import base64
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -14,6 +15,8 @@ from typing import ClassVar
 import pyexiv2
 import pytest
 from PIL import Image, ImageSequence
+
+import img_tagger
 
 MARKER = "[PROCESSED BY AI]"
 SAMPLE_TAGS = ["photo", "sunset", "beach", "ocean", "sky", "clouds"]
@@ -193,50 +196,14 @@ class _Obj:
         self.__dict__.update(kwargs)
 
 
-class FakeOllamaClient:
-    """Stand-in for ollama.Client that returns a canned reply and records calls."""
-
-    instances: ClassVar[list["FakeOllamaClient"]] = []
-    reply: str = ", ".join(SAMPLE_TAGS)
-
-    def __init__(self, host: str | None = None, timeout: float | None = None, **kwargs):
-        self.host = host
-        self.timeout = timeout
-        self.kwargs = kwargs
-        self.calls: list[dict] = []
-        self.closed = False
-        FakeOllamaClient.instances.append(self)
-
-    def close(self):
-        self.closed = True
-
-    def chat(self, model, messages):
-        self.calls.append({"model": model, "messages": messages})
-        return _Obj(message=_Obj(content=self.reply))
-
-    def list(self):
-        return _Obj(models=[_Obj(model=name) for name in FAKE_MODELS])
-
-
 class FakeOpenAIClient:
-    """Stand-in for openai.OpenAI exposing chat.completions.create()."""
+    """Stand-in for openai.OpenAI (both backends use it) exposing chat.completions.create() and models.list()."""
 
     instances: ClassVar[list["FakeOpenAIClient"]] = []
     reply: str = ", ".join(SAMPLE_TAGS)
 
-    def __init__(
-        self,
-        base_url: str | None = None,
-        api_key: str | None = None,
-        timeout: float | None = None,
-        max_retries: int = 2,
-        **kwargs,
-    ):
-        self.base_url = base_url
-        self.api_key = api_key
-        self.timeout = timeout
-        self.max_retries = max_retries
-        self.kwargs = kwargs
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs  # what _create_client() passed
         self.calls: list[dict] = []
         self.closed = False
         self.chat = _Obj(completions=_Obj(create=self._create))
@@ -251,14 +218,17 @@ class FakeOpenAIClient:
         self.closed = True
 
 
-@pytest.fixture
-def fake_ollama(monkeypatch: pytest.MonkeyPatch):
-    import ollama
+def sent_image(client: FakeOpenAIClient, call: int = 0) -> tuple[str, bytes]:
+    """(MIME type, bytes) of the image a get_tags() call sent as a base64 data URL."""
+    url = client.calls[call]["messages"][0]["content"][1]["image_url"]["url"]
+    header, data = url.split(",", 1)
+    return header.removeprefix("data:").removesuffix(";base64"), base64.b64decode(data)
 
-    FakeOllamaClient.instances = []
-    FakeOllamaClient.reply = ", ".join(SAMPLE_TAGS)
-    monkeypatch.setattr(ollama, "Client", FakeOllamaClient)  # img_tagger imports the SDK when it needs it
-    return FakeOllamaClient
+
+def make_job(client: FakeOpenAIClient | None = None, **kwargs) -> img_tagger.TagJob:
+    """A TagJob for process_single_image()/get_tags(): a fresh fake client, model 'm', prompt 'p' unless given."""
+    settings = {"backend": "ollama", "model": "m", "prompt": "p"} | kwargs
+    return img_tagger.TagJob(FakeOpenAIClient() if client is None else client, **settings)
 
 
 @pytest.fixture
@@ -267,7 +237,7 @@ def fake_openai(monkeypatch: pytest.MonkeyPatch):
 
     FakeOpenAIClient.instances = []
     FakeOpenAIClient.reply = ", ".join(SAMPLE_TAGS)
-    monkeypatch.setattr(openai, "OpenAI", FakeOpenAIClient)
+    monkeypatch.setattr(openai, "OpenAI", FakeOpenAIClient)  # img_tagger imports the SDK when it needs it
     return FakeOpenAIClient
 
 

@@ -25,7 +25,7 @@ There is no isolation from root or from other processes running as the operator.
 - Image reads reject nonregular files and symlink/reparse-point redirection; backend clients and image libraries get guarded byte snapshots and never reopen paths.
 - Metadata edits stay within the intended image and its folder. Temporary files are created exclusively there, kept open through all writes, and replaced or removed safely.
 - Temporary and replaced images never grant more access than the source (mode, group, ACLs, DACLs, EFS encryption). If permissions can't be preserved, the edit fails or uses the documented narrower fallback.
-- Model replies and metadata are data: they never trigger commands, other file operations or new network destinations. The clients follow no redirects and send no API keys from the environment.
+- Model replies and metadata are data: they never trigger commands, other file operations or new network destinations. The client follows no redirects and sends no API keys from the environment.
 - Logs must be regular `.log` files owned by the operator, are opened without following a leaf link, and new logs are private.
 - CI must not expose credentials or write access to untrusted contributions.
 
