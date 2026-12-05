@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from conftest import PROXY_VARIABLES, SAMPLE_TAGS, FakeOllamaClient, FakeOpenAIClient, make_gif, make_image
+from conftest import PROXY_VARIABLES, SAMPLE_TAGS, FakeOpenAIClient, make_gif, make_image
 
 import img_tagger
 
@@ -31,8 +31,8 @@ def run(script: str, *args: str, env: dict[str, str] | None = None) -> subproces
     )
 
 
-class _FailingOllama(BaseHTTPRequestHandler):
-    """Lists the default model (so the server check passes) and fails every chat request."""
+class _FailingServer(BaseHTTPRequestHandler):
+    """An OpenAI-compatible stand-in: lists the default model (so the server check passes), fails every chat request."""
 
     def _reply(self, status: int, body: dict) -> None:
         data = json.dumps(body).encode()
@@ -43,20 +43,21 @@ class _FailingOllama(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        self._reply(200, {"models": [{"name": img_tagger.DEFAULT_MODEL, "model": img_tagger.DEFAULT_MODEL}]})
+        model = {"id": img_tagger.DEFAULT_MODEL, "object": "model", "created": 0, "owned_by": "library"}
+        self._reply(200, {"object": "list", "data": [model]})
 
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        self._reply(500, {"error": "stub failure"})
+        self._reply(500, {"error": {"code": 500, "message": "stub failure", "type": "server_error"}})
 
     def log_message(self, *args):
         pass
 
 
 @pytest.fixture
-def failing_ollama():
-    """URL of a local Ollama stand-in whose model replies all fail."""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _FailingOllama)
+def failing_server():
+    """URL of a local model server stand-in whose model replies all fail."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FailingServer)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{server.server_address[1]}"
@@ -73,20 +74,28 @@ def call_main(capsys, *args: str) -> tuple[int, str]:
 class TestMain:
     """Argument handling through main(); none of these reach setup_logging()."""
 
-    def test_missing_backend_package_is_reported(self, capsys, tmp_path, monkeypatch):
+    def test_missing_client_package_is_reported(self, capsys, tmp_path, monkeypatch):
         make_image(tmp_path / "a.png")
-        monkeypatch.setitem(sys.modules, "ollama", None)  # import ollama raises ImportError
+        monkeypatch.setitem(sys.modules, "openai", None)  # import openai raises ImportError
         code, out = call_main(capsys, str(tmp_path))
         assert code == 1
-        assert "Error: The ollama backend needs the 'ollama' package" in out
+        assert "Error: Tagging needs the 'openai' package" in out
 
     def test_clear_needs_no_backend_package(self, capsys, tmp_path, monkeypatch):
         make_image(tmp_path / "a.png")
-        monkeypatch.setitem(sys.modules, "ollama", None)
         monkeypatch.setitem(sys.modules, "openai", None)
         code, out = call_main(capsys, str(tmp_path), "--clear")
         assert code == 0
         assert "Cleared metadata" in out
+
+    def test_ctrl_c_during_the_image_search(self, capsys, tmp_path, monkeypatch):
+        def interrupted(*args):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(img_tagger, "_find_images", interrupted)
+        code, out = call_main(capsys, str(tmp_path), "-r")
+        assert code == 130
+        assert out.rstrip().endswith("Interrupted.")
 
     def test_missing_directory(self, capsys, tmp_path):
         code, out = call_main(capsys, str(tmp_path / "nope"))
@@ -172,13 +181,13 @@ class TestMain:
         make_image(tmp_path / "a.png")
         hosts = []
 
-        def fake_client(backend, host, timeout):
+        def fake_client(host, timeout):
             hosts.append(host)
             return FakeOpenAIClient()
 
         monkeypatch.setattr(img_tagger, "_create_client", fake_client)
         assert img_tagger.main([str(tmp_path), "--backend", "lm-studio"]) == 0
-        img_tagger.process_directory(str(tmp_path), backend="lm-studio")
+        img_tagger.process_directory(img_tagger.RunSettings(str(tmp_path), backend="lm-studio"))
         assert hosts == [img_tagger.DEFAULT_HOSTS["lm-studio"]] * 4  # server check + tagging, two runs
 
 
@@ -229,20 +238,20 @@ class TestImgTaggerCli:
         assert "Traceback" in text
         assert not img_tagger.is_already_processed(image)
 
-    def test_failed_image_prints_no_traceback(self, tmp_path, failing_ollama):
+    def test_failed_image_prints_no_traceback(self, tmp_path, failing_server):
         make_image(tmp_path / "a.png")
-        result = run("img_tagger.py", str(tmp_path), "--host", failing_ollama)
+        result = run("img_tagger.py", str(tmp_path), "--host", failing_server)
         assert result.returncode == 0
         assert "Failed images: 1" in result.stdout
         assert "stub failure" in result.stdout
         assert "Traceback" not in result.stdout + result.stderr
 
-    def test_log_file_records_run(self, tmp_path, failing_ollama):
+    def test_log_file_records_run(self, tmp_path, failing_server):
         images = tmp_path / "images"
         images.mkdir()
         make_image(images / "a.png")
         log = tmp_path / "run.log"
-        result = run("img_tagger.py", str(images), "--host", failing_ollama, "--timeout", "30", "--log", str(log))
+        result = run("img_tagger.py", str(images), "--host", failing_server, "--timeout", "30", "--log", str(log))
 
         assert result.returncode == 0
         assert "Traceback" not in result.stderr
@@ -458,16 +467,17 @@ class TestMaxPixels:
     @pytest.mark.parametrize(
         ("value", "expected"), [(None, img_tagger.DEFAULT_MAX_MEGAPIXELS), ("0", 0.0), ("2.5", 2.5)]
     )
-    def test_reaches_the_backend_call(self, tmp_path, monkeypatch, no_quit_listener, value, expected):
+    @pytest.mark.usefixtures("no_quit_listener")
+    def test_reaches_the_backend_call(self, tmp_path, monkeypatch, value, expected):
         make_image(tmp_path / "a.png")
         budgets = []
 
-        def fake_get_tags(client, model, img_path, prompt, max_megapixels, data=None, label=None):
-            budgets.append(max_megapixels)
+        def fake_get_tags(job, img_path, data=None, label=None):
+            budgets.append(job.max_megapixels)
             return ", ".join(SAMPLE_TAGS)
 
-        monkeypatch.setattr(img_tagger, "_create_client", lambda *args: FakeOllamaClient())
-        monkeypatch.setattr(img_tagger, "get_tags_ollama", fake_get_tags)
+        monkeypatch.setattr(img_tagger, "_create_client", lambda *args: FakeOpenAIClient())
+        monkeypatch.setattr(img_tagger, "get_tags", fake_get_tags)
         args = [str(tmp_path)] + (["--max-pixels", value] if value else [])
         assert img_tagger.main(args) == 0
         assert budgets == [expected]

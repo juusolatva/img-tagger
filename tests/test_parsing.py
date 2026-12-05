@@ -40,6 +40,7 @@ class TestNormalizeTags:
     def test_custom_bounds(self):
         assert normalize_tags(["a", "b", "c"], min_count=2, max_count=2) == ["a", "b"]
         assert normalize_tags(["a"], min_count=2) is None
+        assert normalize_tags(["a", "b", "c"], min_count=3, max_count=2) is None  # trimmed below the minimum
 
 
 # --- parse_text_tags ------------------------------------------------------

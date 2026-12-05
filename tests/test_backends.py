@@ -1,6 +1,5 @@
-"""Tests for the Ollama and LM Studio request helpers, using fake clients (no server needed)."""
+"""Tests for the model request helper and the server check, using fake clients (no server needed)."""
 
-import base64
 import io
 import struct
 import threading
@@ -9,59 +8,48 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import conftest
-import ollama
 import openai
 import pytest
 from conftest import (
     PROXY_VARIABLES,
-    FakeOllamaClient,
     FakeOpenAIClient,
     _Obj,
     make_animated,
     make_gif,
     make_image,
+    make_job,
+    sent_image,
 )
 from PIL import Image, ImageCms
 
 import img_tagger
 
 
-def sent_ollama_image(client: FakeOllamaClient) -> bytes:
-    return client.calls[0]["messages"][0]["images"][0]
-
-
-def sent_lm_studio_image(client: FakeOpenAIClient) -> tuple[str, bytes]:
-    url = client.calls[0]["messages"][0]["content"][1]["image_url"]["url"]
-    header, data = url.split(",", 1)
-    return header.removeprefix("data:").removesuffix(";base64"), base64.b64decode(data)
-
-
-class TestGetTagsOllama:
+class TestGetTags:
     def test_sends_prompt_and_original_bytes_without_pixel_budget(self, tmp_path):
         image = make_image(tmp_path / "a.jpg")
-        client = FakeOllamaClient()
+        client = FakeOpenAIClient()
         client.reply = "a, b, c"
 
-        result = img_tagger.get_tags_ollama(client, "qwen3-vl:8b", image, "describe it", max_megapixels=0)
+        result = img_tagger.get_tags(
+            make_job(client, model="qwen3-vl:8b", prompt="describe it", max_megapixels=0), image
+        )
 
         assert result == "a, b, c"
-        assert client.calls == [
-            {
-                "model": "qwen3-vl:8b",
-                "messages": [{"role": "user", "content": "describe it", "images": [image.read_bytes()]}],
-            }
-        ]
+        assert client.calls[0]["model"] == "qwen3-vl:8b"
+        assert client.calls[0]["messages"][0]["content"][0] == {"type": "text", "text": "describe it"}
+        assert sent_image(client) == ("image/jpeg", image.read_bytes())
 
     def test_sends_scaled_copy_by_default(self, tmp_path):
         image = make_image(tmp_path / "a.jpg", size=(2000, 1000))
-        client = FakeOllamaClient()
-        img_tagger.get_tags_ollama(client, "m", image, "p")
-        with Image.open(io.BytesIO(sent_ollama_image(client))) as sent:
+        client = FakeOpenAIClient()
+        img_tagger.get_tags(make_job(client), image)
+        with Image.open(io.BytesIO(sent_image(client)[1])) as sent:
             assert sent.width * sent.height <= img_tagger.DEFAULT_MAX_MEGAPIXELS * 1_000_000
             assert sent.size == (1414, 707)
 
 
-class TestGetTagsLmStudio:
+class TestGetTagsDataUrl:
     @pytest.mark.parametrize(
         "name, mime",
         [("a.jpg", "image/jpeg"), ("a.png", "image/png"), ("a.webp", "image/webp")],
@@ -70,41 +58,41 @@ class TestGetTagsLmStudio:
         image = make_image(tmp_path / name)
         client = FakeOpenAIClient()
 
-        img_tagger.get_tags_lm_studio(client, "some-model", image, "describe it", max_megapixels=0)
+        img_tagger.get_tags(make_job(client, model="some-model", prompt="describe it", max_megapixels=0), image)
 
         call = client.calls[0]
         assert call["model"] == "some-model"
         text_part, image_part = call["messages"][0]["content"]
         assert text_part == {"type": "text", "text": "describe it"}
         assert image_part["type"] == "image_url"
-        assert sent_lm_studio_image(client) == (mime, image.read_bytes())
+        assert sent_image(client) == (mime, image.read_bytes())
 
     def test_gif_mime_type(self, tmp_path):
         image = make_gif(tmp_path / "a.gif")
         client = FakeOpenAIClient()
-        img_tagger.get_tags_lm_studio(client, "m", image, "p", max_megapixels=0)
-        assert sent_lm_studio_image(client)[0] == "image/gif"
+        img_tagger.get_tags(make_job(client, max_megapixels=0), image)
+        assert sent_image(client)[0] == "image/gif"
 
     def test_mime_type_follows_content_not_extension(self, tmp_path):
         image = tmp_path / "really_png.jpg"
         Image.new("RGB", (4, 4)).save(image, format="PNG")
         for max_megapixels in (0, 1):
             client = FakeOpenAIClient()
-            img_tagger.get_tags_lm_studio(client, "m", image, "p", max_megapixels=max_megapixels)
-            assert sent_lm_studio_image(client)[0] == "image/png"
+            img_tagger.get_tags(make_job(client, max_megapixels=max_megapixels), image)
+            assert sent_image(client)[0] == "image/png"
 
     def test_unknown_format_falls_back_to_jpeg_without_pixel_budget(self, tmp_path):
         bogus = tmp_path / "bogus.png"
         bogus.write_bytes(b"not an image")
         client = FakeOpenAIClient()
-        img_tagger.get_tags_lm_studio(client, "m", bogus, "p", max_megapixels=0)
-        assert sent_lm_studio_image(client)[0] == "image/jpeg"
+        img_tagger.get_tags(make_job(client, max_megapixels=0), bogus)
+        assert sent_image(client)[0] == "image/jpeg"
 
     def test_returns_message_content(self, tmp_path):
         image = make_image(tmp_path / "a.png")
         client = FakeOpenAIClient()
         client.chat = _Obj(completions=_Obj(create=lambda **kw: _Obj(choices=[_Obj(message=_Obj(content="x, y"))])))
-        assert img_tagger.get_tags_lm_studio(client, "m", image, "p") == "x, y"
+        assert img_tagger.get_tags(make_job(client), image) == "x, y"
 
 
 def model_image(data: bytes, max_megapixels: float = 1.0) -> tuple[Image.Image, str]:
@@ -155,22 +143,16 @@ class TestModelImage:
         assert b"Exif" not in sent
         assert b"xmp" not in sent.lower()
 
-    @pytest.mark.parametrize("backend", ["ollama", "lm-studio"])
     @pytest.mark.parametrize("size", [(64, 48), (2000, 1000)], ids=["small", "scaled"])
-    def test_strips_jpeg_comment_and_png_icc_profile(self, tmp_path, backend, size):
+    def test_strips_jpeg_comment_and_png_icc_profile(self, tmp_path, size):
         icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
         jpeg, png = tmp_path / "a.jpg", tmp_path / "a.png"
         Image.new("RGB", size, "red").save(jpeg, format="JPEG", comment=b"private caption")
         Image.new("RGB", size, "red").save(png, format="PNG", icc_profile=icc)
         for path in (jpeg, png):
-            if backend == "ollama":
-                client = FakeOllamaClient()
-                img_tagger.get_tags_ollama(client, "m", path, "p")
-                sent = sent_ollama_image(client)
-            else:
-                client = FakeOpenAIClient()
-                img_tagger.get_tags_lm_studio(client, "m", path, "p")
-                sent = sent_lm_studio_image(client)[1]
+            client = FakeOpenAIClient()
+            img_tagger.get_tags(make_job(client), path)
+            sent = sent_image(client)[1]
             assert b"private caption" not in sent
             with Image.open(io.BytesIO(sent)) as image:
                 assert "comment" not in image.info
@@ -267,25 +249,14 @@ def redirecting_server(monkeypatch):
 
 
 class TestClientHardening:
-    """The real SDK clients from _create_client(): no ambient credentials, no redirects (security audit 1 and 3)."""
+    """The real SDK client from _create_client(): no ambient credentials, no redirects (security audit 1 and 3)."""
 
-    def test_ollama_sends_no_api_key_and_follows_no_redirect(self, monkeypatch, redirecting_server):
+    def test_sends_no_openai_credentials_and_follows_no_redirect(self, monkeypatch, redirecting_server):
         url, requests = redirecting_server
-        monkeypatch.setenv("OLLAMA_API_KEY", "secret-key")
-        client = img_tagger._create_client("ollama", url, timeout=5)
-        with pytest.raises(ollama.ResponseError):
-            client.list()
-        with pytest.raises(ollama.ResponseError):
-            client.chat(model="m", messages=[{"role": "user", "content": "p", "images": [b"x"]}])
-        client.close()
-        assert [path for path, _ in requests] == ["/api/tags", "/api/chat"]
-        assert all("authorization" not in headers for _, headers in requests)
-
-    def test_lm_studio_sends_no_openai_ids_and_follows_no_redirect(self, monkeypatch, redirecting_server):
-        url, requests = redirecting_server
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-secret")
         monkeypatch.setenv("OPENAI_ORG_ID", "org-secret")
         monkeypatch.setenv("OPENAI_PROJECT_ID", "proj-secret")
-        client = img_tagger._create_client("lm-studio", url + "/", timeout=5)  # trailing slash: no "//v1"
+        client = img_tagger._create_client(url + "/", timeout=5)  # trailing slash: no "//v1"
         with pytest.raises(openai.APIStatusError):
             client.models.list()
         with pytest.raises(openai.APIStatusError):
@@ -295,19 +266,19 @@ class TestClientHardening:
         for _, headers in requests:
             assert "openai-organization" not in headers
             assert "openai-project" not in headers
-            assert headers["authorization"] == "Bearer lm-studio"  # the placeholder, not OPENAI_API_KEY
+            assert headers["authorization"] == "Bearer local"  # the placeholder, not OPENAI_API_KEY
 
-    def test_server_check_closes_its_client(self, fake_ollama):
+    def test_server_check_closes_its_client(self, fake_openai):
         img_tagger._check_server("ollama", "http://fake:1", conftest.FAKE_MODELS[0])
-        assert [client.closed for client in fake_ollama.instances] == [True]
+        assert [client.closed for client in fake_openai.instances] == [True]
 
 
 class TestLoggedReply:
     def test_long_reply_is_cut_in_the_log(self, tmp_path, caplog):
-        client = FakeOllamaClient()
+        client = FakeOpenAIClient()
         client.reply = "x" * (img_tagger.MAX_LOGGED_REPLY_CHARS + 500)
         with caplog.at_level("DEBUG", logger="img_tagger"):
-            img_tagger.get_tags_ollama(client, "m", make_image(tmp_path / "a.png"), "p")
+            img_tagger.get_tags(make_job(client), make_image(tmp_path / "a.png"))
         logged = [r.getMessage() for r in caplog.records if "Raw Ollama response" in r.getMessage()]
         assert logged[0].endswith("x... [500 more characters not logged]")
         assert len(logged[0]) < img_tagger.MAX_LOGGED_REPLY_CHARS + 200
@@ -317,24 +288,19 @@ class TestLoggedReply:
         assert img_tagger._log_excerpt(None) is None
 
 
-class TestLmStudioReply:
+class TestEmptyReply:
     def test_no_choices_counts_as_empty_reply(self, tmp_path):
         client = FakeOpenAIClient()
         client._create = lambda model, messages: _Obj(choices=[])
         client.chat = _Obj(completions=_Obj(create=client._create))
-        assert img_tagger.get_tags_lm_studio(client, "m", make_image(tmp_path / "a.png"), "p") == ""
+        assert img_tagger.get_tags(make_job(client), make_image(tmp_path / "a.png")) == ""
 
 
 class TestMissingContent:
-    def test_ollama_none_content_becomes_empty(self, tmp_path):
-        client = FakeOllamaClient()
-        client.reply = None
-        assert img_tagger.get_tags_ollama(client, "m", make_image(tmp_path / "a.png"), "p") == ""
-
-    def test_lm_studio_none_content_becomes_empty(self, tmp_path):
+    def test_none_content_becomes_empty(self, tmp_path):
         client = FakeOpenAIClient()
         client.reply = None
-        assert img_tagger.get_tags_lm_studio(client, "m", make_image(tmp_path / "a.png"), "p") == ""
+        assert img_tagger.get_tags(make_job(client), make_image(tmp_path / "a.png")) == ""
 
 
 class TestModelImageAnyPillowError:
@@ -354,30 +320,23 @@ class TestModelImageAnyPillowError:
             raise OSError("truncated")
 
         monkeypatch.setattr(img_tagger, "_scaled_image", broken)
-        img_tagger.get_tags_ollama(FakeOllamaClient(), "m", make_image(tmp_path / "a.png"), "p")
+        img_tagger.get_tags(make_job(), make_image(tmp_path / "a.png"))
         assert "Warning: Could not prepare a scaled copy of a.png" in capsys.readouterr().out
 
 
 class TestSnapshotArgument:
-    @pytest.mark.parametrize("backend", ["ollama", "lm-studio"])
-    def test_given_snapshot_is_sent_without_reading_the_path(self, tmp_path, backend):
+    def test_given_snapshot_is_sent_without_reading_the_path(self, tmp_path):
         data = make_image(tmp_path / "a.png").read_bytes()
-        missing = tmp_path / "gone.png"
-        if backend == "ollama":
-            client = FakeOllamaClient()
-            img_tagger.get_tags_ollama(client, "m", missing, "p", 0, data=data)
-            assert sent_ollama_image(client) == data
-        else:
-            client = FakeOpenAIClient()
-            img_tagger.get_tags_lm_studio(client, "m", missing, "p", 0, data=data)
-            assert sent_lm_studio_image(client) == ("image/png", data)
+        client = FakeOpenAIClient()
+        img_tagger.get_tags(make_job(client, max_megapixels=0), tmp_path / "gone.png", data)
+        assert sent_image(client) == ("image/png", data)
 
 
 class TestCheckServer:
     """_check_server(): fail before any image if the server is down or lacks the model."""
 
     @pytest.fixture
-    def models(self, monkeypatch, fake_ollama, fake_openai):
+    def models(self, monkeypatch, fake_openai):
         """Sets what the fake servers list."""
 
         def set_models(*names):
@@ -451,8 +410,7 @@ class TestCheckServer:
         def refuse():
             raise ConnectionError("connection refused")
 
-        class DownClient:  # both SDK shapes: Ollama's client.list(), LM Studio's client.models.list()
-            list = staticmethod(refuse)
+        class DownClient:
             models = _Obj(list=refuse)
 
             def close(self):
@@ -467,9 +425,9 @@ class TestCheckServer:
     def test_check_uses_short_timeout(self, monkeypatch, timeout, expected):
         timeouts = []
 
-        def fake_client(backend, host, client_timeout):
+        def fake_client(host, client_timeout):
             timeouts.append(client_timeout)
-            return FakeOllamaClient()
+            return FakeOpenAIClient()
 
         monkeypatch.setattr(img_tagger, "_create_client", fake_client)
         img_tagger._check_server("ollama", "http://fake:1", "test-model", timeout)
@@ -480,14 +438,14 @@ class TestCheckServer:
         image = make_image(tmp_path / "a.png")
         assert img_tagger.main([str(tmp_path), "--host", "http://fake:1"]) == 1
         assert "Error: The Ollama server at http://fake:1 has no model" in capsys.readouterr().out
-        assert all(client.calls == [] for client in FakeOllamaClient.instances)
+        assert all(client.calls == [] for client in FakeOpenAIClient.instances)
         assert not img_tagger.is_already_processed(image)
 
     def test_clear_needs_no_server(self, models, tmp_path):
         models()
         make_image(tmp_path / "a.png")
         assert img_tagger.main([str(tmp_path), "--clear"]) == 0
-        assert FakeOllamaClient.instances == []
+        assert FakeOpenAIClient.instances == []
 
 
 class TestLargeImages:
@@ -514,8 +472,8 @@ class TestLargeImages:
     def test_image_over_the_limit_fails_with_a_clear_reason(self, tmp_path, monkeypatch):
         monkeypatch.setattr(img_tagger, "MAX_DECODE_PIXELS", 100)
         path = make_image(tmp_path / "a.png")
-        client = FakeOllamaClient()
-        status, _, message, _ = img_tagger.process_single_image(path, client, "ollama", "m", "p", threading.Event())
+        client = FakeOpenAIClient()
+        status, _, message, _ = img_tagger.process_single_image(path, make_job(client))
         assert status == "FAILED"
         assert message.startswith("Image too large to scale for the model")
         assert client.calls == []  # not sent as the original instead
@@ -584,9 +542,9 @@ class TestUnscaledSizeLimit:
 
     def test_max_pixels_zero_refuses_a_large_original(self, tmp_path, monkeypatch):
         monkeypatch.setattr(img_tagger, "MAX_UNSCALED_BYTES", 10)
-        client = FakeOllamaClient()
+        client = FakeOpenAIClient()
         path = make_image(tmp_path / "a.png")
-        status, _, message, _ = img_tagger.process_single_image(path, client, "ollama", "m", "p", threading.Event(), 0)
+        status, _, message, _ = img_tagger.process_single_image(path, make_job(client, max_megapixels=0))
         assert status == "FAILED"
         assert message.startswith("Image too large to send unscaled")
         assert "use --max-pixels" in message

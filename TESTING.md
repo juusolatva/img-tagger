@@ -41,8 +41,8 @@ Each image is copied to a temporary folder (the originals are never changed) and
 
 Re-test when `_create_client()`, `_check_server()` or the backend calls change.
 
-- [ ] Ollama on another LAN machine (`OLLAMA_HOST=0.0.0.0` on the server, `--host http://<ip>:11434`)
-- [ ] LM Studio on another LAN machine (Serve on Local Network, `--host http://<ip>:1234`)
+- [ ] Ollama on another LAN machine (`OLLAMA_HOST=0.0.0.0` on the server, `--host http://<ip>:11434`) (last passed 2026-12-05 through the `openai` client: Ollama 0.40.2, `qwen3-vl:4b-instruct-q8_0`, CLI run and integration tests)
+- [ ] LM Studio on another LAN machine (Serve on Local Network, `--host http://<ip>:1234`) (not re-run after the 2026-12 switch of Ollama to the `openai` client; LM Studio's code path stayed the same)
 - [ ] LM Studio with a GGUF model whose `mmproj-*.gguf` is missing: every image fails with `does not support image inputs`
 - [ ] LM Studio with `--workers 4` and the model not loaded yet: any failed images are tagged on a second run
 
@@ -50,7 +50,7 @@ Re-test when `_create_client()`, `_check_server()` or the backend calls change.
 
 Re-test when the Windows file-safety code changes (`_pin_windows_directory()`, `_create_windows_temp()`, `_rename_windows_handle()`, `_discard_windows_temp()`, DACL handling) or the `msvcrt` quit listener changes. The drive tests matter most: if the code misbehaves there, **every** image on such a drive fails.
 
-- [ ] Local NTFS: tag and `--clear`, read-only images stay read-only, pinned folders can't be renamed during a run (last passed 2026-10 on Windows 11, before the 2026-11-21 changes to `_pin_windows_directory()` and the EFS check)
+- [ ] Local NTFS: tag and `--clear`, read-only images stay read-only, pinned folders can't be renamed during a run (last passed 2026-10 on Windows 11, before the 2026-11-21 changes to `_pin_windows_directory()` and the EFS check, and before the 2026-12 code-health split of `_pin_windows_directory()`, `_open_log()`, `_source_bytes()` and `_file_attributes()` into helpers)
 - [ ] FAT32 USB stick: tag and `--clear`
 - [ ] exFAT USB stick: tag and `--clear`
 - [ ] Read-only image on FAT32 or exFAT
