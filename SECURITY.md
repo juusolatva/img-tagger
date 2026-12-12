@@ -28,7 +28,7 @@ There is no isolation from root or from other processes running as the operator.
 - Model replies and metadata are data: they never trigger commands, other file operations or new network destinations. The client follows no redirects and sends no API keys from the environment.
 - Logs must be regular `.log` files owned by the operator, are opened without following a leaf link, and new logs are private.
 - CI must not expose credentials or write access to untrusted contributions.
-- Dependencies install from the hash-checked `uv.lock`; uv and Dependabot resolve only releases at least 7 days old (dependency cooldown).
+- uv installs (`uv sync`, and every CI job) come from the hash-checked `uv.lock`; uv and Dependabot resolve only releases at least 7 days old (dependency cooldown).
 
 ## Reportable Findings
 
@@ -39,6 +39,7 @@ Report reachable violations with concrete attacker control, prerequisites and im
 - The copy sent to the model has no metadata, but `--max-pixels 0` and failed copy preparation send the original bytes, metadata included (a failed copy is shown as a warning). The chosen server receives the images, so trust in it and in the network path matters. Logs contain paths and raw replies.
 - The `[PROCESSED BY AI]` marker is unauthenticated and causes a skip. `--clear` and metadata repair remove metadata by design, and repair can re-encode pixels.
 - Resource limits are partial: files over 256 MiB are refused, originals over 32 MiB aren't sent unscaled, decoding an image (the copy for the model, or a repair, all frames counted) over 250 million pixels is refused in place of Pillow's own decompression-bomb limit, and logged replies are cut at 4000 characters, and decodes over 25 million pixels run one at a time, but model replies have no memory budget.
+- The pip install in the README (`pip install -r requirements.txt`) resolves the `>=` bounds to the newest releases: no lockfile hashes and no cooldown, so it can install a release published minutes earlier.
 - Windows FAT32/exFAT and network shares are untested. On Windows, anyone who can write an image's folder can race the final rename (only within that pinned folder), and folders granting neither traverse nor list access can't be pinned and are refused. POSIX protection relies on the image folder's ownership and write restrictions.
 
 These document current behavior, not blanket risk acceptance; further exclusions need the owner's confirmation.
