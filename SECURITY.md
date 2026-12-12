@@ -28,6 +28,7 @@ There is no isolation from root or from other processes running as the operator.
 - Model replies and metadata are data: they never trigger commands, other file operations or new network destinations. The client follows no redirects and sends no API keys from the environment.
 - Logs must be regular `.log` files owned by the operator, are opened without following a leaf link, and new logs are private.
 - CI must not expose credentials or write access to untrusted contributions.
+- Dependencies install from the hash-checked `uv.lock`; uv and Dependabot resolve only releases at least 7 days old (dependency cooldown).
 
 ## Reportable Findings
 
