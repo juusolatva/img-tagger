@@ -1,0 +1,5 @@
+# Advisories that don't affect this project. Give each an `ignoreUntil`, so the scan fails again as a reminder.
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9" # CVE-2026-137940
+ignoreUntil = 2027-01-16
+reason = "Pillow's ImageMath is never used; no fixed Pillow release yet (expected in 13.1.0)"
