@@ -26,7 +26,7 @@ CodeScene code health is stricter; check with `cs review img_tagger.py tests/*.p
 
 ## CI
 
-`.github/workflows/ci.yml` runs on pushes to `main`, pull requests and manual dispatch. Every job has `timeout-minutes`; checkouts use `persist-credentials: false`. All actions and reusable workflows are pinned to full commit SHAs with a `# vX.Y.Z` comment.
+`.github/workflows/ci.yml` runs on pushes to `main`, pull requests, weekly (Saturday, shortly before OSV-Scanner) and manual dispatch. Every job has `timeout-minutes`; checkouts use `persist-credentials: false`. All actions and reusable workflows are pinned to full commit SHAs with a `# vX.Y.Z` comment.
 
 - **Ruff**: runs from the locked environment (`uv sync --locked --no-build --only-dev`), so the Ruff version comes from `uv.lock`.
 - **Lockfile**: `uv lock --check` (fails if `uv.lock` doesn't match `pyproject.toml`), and `requirements.txt` must list exactly the `[project] dependencies`. Every job gets uv from the SHA-pinned `astral-sh/setup-uv` (checksum-verified); Dependabot bumps the action but not its `version:` input: keep that in step with your local uv.
