@@ -628,13 +628,15 @@ def test_same_size_change_with_the_old_mtime_during_the_edit_is_kept(tmp_path):
     original = image.read_bytes()
     changed = original[:-1] + bytes([original[-1] ^ 1])
     before = image.stat()
-    with (
-        pytest.raises(img_tagger._UnsafeImagePath, match="changed during processing"),
-        img_tagger._image_edit(image) as (source, output),
-    ):
-        output.write(source)
-        image.write_bytes(changed)
-        os.utime(image, ns=(before.st_atime_ns, before.st_mtime_ns))
-        assert img_tagger._same_version(image.stat(), before)
+
+    def edit_while_the_image_changes():
+        with img_tagger._image_edit(image) as (source, output):
+            output.write(source)
+            image.write_bytes(changed)
+            os.utime(image, ns=(before.st_atime_ns, before.st_mtime_ns))
+            assert img_tagger._same_version(image.stat(), before)
+
+    with pytest.raises(img_tagger._UnsafeImagePath, match="changed during processing"):
+        edit_while_the_image_changes()
     assert image.read_bytes() == changed
     assert leftover_temp_files(tmp_path) == []
