@@ -10,7 +10,16 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import SAMPLE_TAGS, FakeOpenAIClient, make_animated, make_gif, make_image, make_job, sent_image
+from conftest import (
+    SAMPLE_TAGS,
+    FakeOpenAIClient,
+    leftover_temp_files,
+    make_animated,
+    make_gif,
+    make_image,
+    make_job,
+    sent_image,
+)
 
 import img_tagger
 
@@ -612,3 +621,22 @@ def test_temporary_is_synced_before_it_replaces_the_image(tmp_path, monkeypatch)
     info = image.stat()
     expected_mode = stat.S_IMODE(info.st_mode)
     assert events == [("fsync", info.st_ino, expected_mode), "replace"]
+
+
+def test_same_size_change_with_the_old_mtime_during_the_edit_is_kept(tmp_path):
+    image = make_image(tmp_path / "a.png")
+    original = image.read_bytes()
+    changed = original[:-1] + bytes([original[-1] ^ 1])
+    before = image.stat()
+
+    def edit_while_the_image_changes():
+        with img_tagger._image_edit(image) as (source, output):
+            output.write(source)
+            image.write_bytes(changed)
+            os.utime(image, ns=(before.st_atime_ns, before.st_mtime_ns))
+            assert img_tagger._same_version(image.stat(), before)
+
+    with pytest.raises(img_tagger._UnsafeImagePath, match="changed during processing"):
+        edit_while_the_image_changes()
+    assert image.read_bytes() == changed
+    assert leftover_temp_files(tmp_path) == []

@@ -549,4 +549,50 @@ class TestOutputIntegrity:
         lines = log.read_text(encoding="utf-8").splitlines()
         assert any(line.endswith("Processing evil\\n2026-01-01 00:00:00 [INFO] fake record") for line in lines)
         assert any(line.endswith("Failed: a\\nb.png") for line in lines)
-        assert "Traceback (most recent call last):" in lines  # tracebacks keep their own lines
+        assert "  Traceback (most recent call last):" in lines  # tracebacks keep their own lines, indented
+
+    def test_exception_text_cannot_fake_log_records(self, tmp_path, restore_logging):
+        log = tmp_path / "run.log"
+        img_tagger.setup_logging(str(log))
+        fake = "2026-01-01 00:00:00,000 [INFO] MainThread img_tagger: fake record"
+        try:
+            try:
+                raise ValueError(f"cause\n{fake}")
+            except ValueError as cause:
+                raise RuntimeError(f"boom\n{fake}\r\x1b[31m\u202e") from cause
+        except RuntimeError:
+            record = img_tagger.logger.makeRecord("img_tagger", 40, "f", 1, "Failed", (), sys.exc_info())
+        record.exc_text = f"cached by another handler\n{fake}"
+        img_tagger.logger.handle(record)
+        text = log.read_text(encoding="utf-8")
+        assert text.count(f"\n  {fake}") == 2  # the cause and the error, both indented
+        assert f"\n{fake}" not in text
+        assert "\\r\\x1b[31m\\u202e" in text
+        assert not set("\r\x1b\u202e") & set(text)
+        assert record.exc_text.startswith("cached")  # other handlers' text is left alone
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["{evil}"],
+            ["{evil}", "--clear"],
+            ["{evil}-missing"],
+            ["{evil}", "--log", "{evil}"],
+            ["{evil}", "--log", "{evil}/file/run.log"],
+        ],
+    )
+    def test_paths_are_escaped_on_the_console(self, capsys, tmp_path, restore_logging, args):
+        evil = tmp_path / "x\x1b[31m\u202e"
+        try:
+            evil.mkdir()
+        except OSError:
+            pytest.skip("control characters are not allowed in file names here")
+        (evil / "file").touch()
+        img_tagger.main([arg.format(evil=evil) for arg in args])
+        out = capsys.readouterr().out
+        assert "\\x1b[31m\\u202e" in out
+        assert not set("\x1b\u202e") & set(out)
+
+    def test_host_is_escaped_on_the_console(self, capsys):
+        img_tagger._announce_run(img_tagger.RunSettings("images", host="http://x\x1b[31m"), 1)
+        assert "Target: http://x\\x1b[31m\n" in capsys.readouterr().out

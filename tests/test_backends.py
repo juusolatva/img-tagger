@@ -6,6 +6,7 @@ import threading
 import warnings
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import conftest
 import openai
@@ -461,13 +462,24 @@ class TestLargeImages:
 
     def test_large_jpeg_is_scaled_with_a_reduced_decode(self, tmp_path, monkeypatch):
         # 6 MP is over the (lowered) limit, but libjpeg decodes it at half size for a 1 MP copy
-        monkeypatch.setattr(img_tagger, "MAX_DECODE_PIXELS", 2_000_000)
+        monkeypatch.setattr(img_tagger, "MAX_JPEG_DECODE_PIXELS", 2_000_000)
         path = tmp_path / "big.jpg"
         Image.new("RGB", (3000, 2000), "red").save(path)
         sent, mime = img_tagger._model_image(path.read_bytes())
         assert mime == "image/jpeg"
         with Image.open(io.BytesIO(sent)) as img:
             assert img.width * img.height <= 1_000_000
+
+    @pytest.mark.parametrize(
+        ("fmt", "limit"), [("JPEG", 250_000_000), ("PNG", 100_000_000), ("WEBP", 100_000_000), ("GIF", 100_000_000)]
+    )
+    def test_decode_limit_depends_on_the_format(self, fmt, limit):
+        # Only the size and format are looked at, so no image this big is needed
+        at_limit = SimpleNamespace(format=fmt, width=limit // 10_000, height=10_000)
+        img_tagger._decode_slot(at_limit, 1, "repair")
+        over = SimpleNamespace(format=fmt, width=limit // 10_000 + 1, height=10_000)
+        with pytest.raises(img_tagger._ImageTooLarge, match=f"max {limit // 10**6} MP"):
+            img_tagger._decode_slot(over, 1, "repair")
 
     def test_image_over_the_limit_fails_with_a_clear_reason(self, tmp_path, monkeypatch):
         monkeypatch.setattr(img_tagger, "MAX_DECODE_PIXELS", 100)
