@@ -423,6 +423,24 @@ class TestSnapshotPipeline:
         assert not img_tagger.is_already_processed(image)
         assert leftover_temp_files(tmp_path) == []
 
+    def test_same_size_change_with_the_old_mtime_is_not_tagged(self, tmp_path):
+        image = make_image(tmp_path / "a.png")
+        changed = image.read_bytes() + b"b"
+        image.write_bytes(image.read_bytes() + b"a")  # bytes after the end of a PNG are ignored
+
+        class ChangingClient(FakeOpenAIClient):
+            def _create(self, model, messages):
+                before = image.stat()
+                image.write_bytes(changed)
+                os.utime(image, ns=(before.st_atime_ns, before.st_mtime_ns))
+                assert img_tagger._same_version(image.stat(), before)
+                return super()._create(model, messages)
+
+        status, _, message, _ = run_single(image, client=ChangingClient())
+        assert status == "FAILED"
+        assert "changed during processing" in message
+        assert image.read_bytes() == changed
+
     def test_unreadable_image_reports_the_reason(self, tmp_path):
         client = FakeOpenAIClient()
         status, _, message, _ = run_single(tmp_path / "missing.png", client=client)

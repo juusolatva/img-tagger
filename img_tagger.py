@@ -12,6 +12,7 @@ images via the --clear option. Run it as a script; see -h for the options.
 import argparse
 import base64
 import contextlib
+import copy
 import errno
 import importlib
 import io
@@ -84,9 +85,12 @@ MAX_IMAGE_BYTES = 256 * 1024 * 1024
 # (bytes, base64, data URL, request body), and servers scale images down for the model anyway
 MAX_UNSCALED_BYTES = 32 * 1024 * 1024
 # Pixels (frames x width x height) Pillow may decode for one image: the copy for the model and the metadata
-# repair. Enough for 200 MP phone photos; it replaces Pillow's own limit (a warning over ~89 MP printed over
-# the progress bar, an error over ~179 MP), which applied even where nothing is decoded.
-MAX_DECODE_PIXELS = 250_000_000
+# repair. It replaces Pillow's own limit (a warning over ~89 MP printed over the progress bar, an error over
+# ~179 MP), which applied even where nothing is decoded. JPEGs get a higher limit, enough for 200 MP phone
+# photos: other formats can't be decoded at a reduced size and take up to 16 bytes per pixel (WebP), so a
+# tiny file could use gigabytes.
+MAX_DECODE_PIXELS = 100_000_000
+MAX_JPEG_DECODE_PIXELS = 250_000_000
 # Decodes above this many pixels take turns (large_decode_lock), so workers never hold several huge images
 LARGE_DECODE_PIXELS = 25_000_000
 Image.MAX_IMAGE_PIXELS = None
@@ -250,10 +254,23 @@ def _shown(text: str) -> str:
 
 
 class _LogFormatter(logging.Formatter):
-    """Escapes control characters in each log message so every record stays one line (tracebacks are appended as is)."""
+    """
+    Escapes control characters so names and server messages can't fake records: each message stays one
+    line, and traceback lines (an exception's text may contain newlines) are indented, unlike any record.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        # A copy without the cached traceback text: another handler's formatter may have filled it in
+        # unescaped, and ours shouldn't reach other handlers
+        record = copy.copy(record)
+        record.exc_text = None
+        return super().format(record)
 
     def formatMessage(self, record: logging.LogRecord) -> str:
         return _shown(super().formatMessage(record))
+
+    def formatException(self, ei: Any) -> str:
+        return "\n".join(f"  {_shown(line)}" for line in super().formatException(ei).split("\n"))
 
 
 def _warn(message: str) -> None:
@@ -966,18 +983,20 @@ class ImageSnapshot:
 
 
 class _ImageTooLarge(ValueError):
-    """Decoding the image would exceed MAX_DECODE_PIXELS."""
+    """Decoding the image would exceed MAX_DECODE_PIXELS (JPEG: MAX_JPEG_DECODE_PIXELS)."""
 
 
 def _decode_slot(img: Image.Image, frames: int, action: str) -> contextlib.AbstractContextManager:
     """
-    Checked before decoding frames x img.size pixels: refuses more than MAX_DECODE_PIXELS, and returns
-    large_decode_lock for more than LARGE_DECODE_PIXELS (one such decode at a time), else a no-op context.
+    Checked before decoding frames x img.size pixels: refuses more than MAX_DECODE_PIXELS (JPEG:
+    MAX_JPEG_DECODE_PIXELS), and returns large_decode_lock for more than LARGE_DECODE_PIXELS (one such
+    decode at a time), else a no-op context.
     """
     pixels = frames * img.width * img.height
-    if pixels > MAX_DECODE_PIXELS:
+    limit = MAX_JPEG_DECODE_PIXELS if img.format == "JPEG" else MAX_DECODE_PIXELS
+    if pixels > limit:
         what = f"{frames} frames of {img.width}x{img.height}" if frames > 1 else f"{img.width}x{img.height}"
-        raise _ImageTooLarge(f"Image too large to {action} ({what} pixels, max {MAX_DECODE_PIXELS // 10**6} MP)")
+        raise _ImageTooLarge(f"Image too large to {action} ({what} pixels, max {limit // 10**6} MP)")
     return large_decode_lock if pixels > LARGE_DECODE_PIXELS else contextlib.nullcontext()
 
 
@@ -1001,16 +1020,16 @@ def _check_replacement(
 
 @contextlib.contextmanager
 def _image_edit(
-    image_path: Path | str, expected: os.stat_result | None = None, found: os.stat_result | None = None
+    image_path: Path | str, expected: tuple[bytes, os.stat_result] | None = None, found: os.stat_result | None = None
 ) -> Generator[tuple[bytes, BinaryIO]]:
     """
     Keep source permissions, parent identity and temporary descriptor bound to an edit. With expected
-    (the stat of an earlier snapshot, e.g. the one sent to the model), refuse a file that has since
+    (an earlier _read_image_snapshot(), e.g. the one sent to the model), refuse a file that has since
     been replaced or modified; found as in _source_bytes().
     """
     with _image_parent(Path(image_path)) as (path, parent_fd):
         data, original, attributes = _source_bytes(path, parent_fd, permissions=True, found=found)
-        _refuse_changed_source(original, expected, path.name)
+        _refuse_changed_source((data, original), expected, path.name)
         fd, temporary = _create_image_temp(path.parent, parent_fd, attributes.get(_Win.SECURITY_KEY))
         try:
             with _temp_file_object(fd, temporary, parent_fd) as output:
@@ -1040,10 +1059,17 @@ def _image_edit(
                     os.unlink(temporary.name, dir_fd=parent_fd)
 
 
-def _refuse_changed_source(original: os.stat_result, expected: os.stat_result | None, name: str) -> None:
-    """Refuses a source that is no longer the earlier snapshot (expected, if given) the edit is based on."""
+def _refuse_changed_source(
+    current: tuple[bytes, os.stat_result], expected: tuple[bytes, os.stat_result] | None, name: str
+) -> None:
+    """
+    Refuses a source that is no longer the earlier snapshot (expected, if given) the edit is based on. The
+    bytes are compared too: size and mtime alone miss a same-size edit that restores the mtime.
+    """
 
-    if expected is not None and not _same_version(original, expected):
+    if expected is None:
+        return
+    if not _same_version(current[1], expected[1]) or current[0] != expected[0]:
         raise _UnsafeImagePath(f"File changed during processing: {name}")
 
 
@@ -1232,7 +1258,10 @@ def _pyexiv2_edited(data: bytes, edit: Callable[[Any], None]) -> bytes:
 
 
 def write_metadata(
-    image_path: str, tags_list: list[str], expected: os.stat_result | None = None, label: str | None = None
+    image_path: str,
+    tags_list: list[str],
+    expected: tuple[bytes, os.stat_result] | None = None,
+    label: str | None = None,
 ) -> None:
     """
     Writes tags to image metadata (JPEG, WebP, PNG) using pyexiv2.
@@ -1244,7 +1273,7 @@ def write_metadata(
     Args:
         image_path: The path to the target image file.
         tags_list: A list of strings representing the tags to embed.
-        expected: The stat of the snapshot the tags describe; a file changed since then is refused.
+        expected: The _read_image_snapshot() the tags describe; a file changed since then is refused.
         label: How warnings name the image (default its file name).
     """
 
@@ -1278,14 +1307,14 @@ def write_metadata(
         output.write(tagged)
 
 
-def write_gif_tags(image_path: str, tags_list: list[str], expected: os.stat_result | None = None) -> None:
+def write_gif_tags(image_path: str, tags_list: list[str], expected: tuple[bytes, os.stat_result] | None = None) -> None:
     """
     Writes tags to a GIF as its comment, leaving everything else in the file byte for byte unchanged.
 
     Args:
         image_path: The path to the GIF file.
         tags_list: A list of strings representing the tags to embed.
-        expected: The stat of the snapshot the tags describe; a file changed since then is refused.
+        expected: The _read_image_snapshot() the tags describe; a file changed since then is refused.
     """
 
     with _image_edit(image_path, expected) as (source, output):
@@ -1386,7 +1415,7 @@ def tag_image(
     """
 
     fmt = _taggable_format(image_path, snapshot)
-    expected = None if snapshot is None else snapshot.info
+    expected = None if snapshot is None else (snapshot.data, snapshot.info)
     try:
         if fmt == "GIF":
             write_gif_tags(image_path, tags_list, expected)
@@ -1463,8 +1492,8 @@ def clear_tags(image_path: Path | str, found: os.stat_result | None = None, labe
     try:
         # Validated on a snapshot first, so an unusable file gets no temporary; the edit then
         # refuses a file that changed since (like tagging)
-        source, snapshot = _read_image_snapshot(p, found)
-        fmt = get_image_format(source)
+        snapshot = _read_image_snapshot(p, found)
+        fmt = get_image_format(snapshot[0])
         gif = _is_gif(p, fmt)
         if not gif and fmt not in PYEXIV2_FORMATS:
             raise ValueError(f"Unsupported file format: {fmt}" if fmt else "Unreadable image")
@@ -2426,7 +2455,7 @@ def clear_directory(
     if image_files is None:
         image_files = _find_images(directory, recursive)
     if not image_files:
-        print(f"No valid images found in '{directory}'.")
+        print(f"No valid images found in '{_shown(directory)}'.")
         return
 
     print(f"Resetting tags for {len(image_files)} images...")
@@ -2484,7 +2513,7 @@ def process_directory(settings: RunSettings, image_files: Mapping[Path, os.stat_
     if image_files is None:
         image_files = _find_images(settings.directory, settings.recursive)
     if not image_files:
-        print(f"No valid images found in '{settings.directory}'.")
+        print(f"No valid images found in '{_shown(settings.directory)}'.")
         return
 
     _announce_run(settings, len(image_files))
@@ -2509,7 +2538,7 @@ def process_directory(settings: RunSettings, image_files: Mapping[Path, os.stat_
 def _announce_run(settings: RunSettings, image_count: int) -> None:
     """Prints and logs what the run is about to do."""
 
-    print(f"Initialized backend: {settings.backend} | Target: {settings.server}")
+    print(f"Initialized backend: {settings.backend} | Target: {_shown(settings.server)}")
     print(f"Found {image_count} images to process. Starting...\n")
     logger.info(
         f"Tagging {image_count} images in {settings.directory} (recursive={settings.recursive}) via "
@@ -2645,10 +2674,10 @@ def _prepare_run(args: argparse.Namespace) -> dict[Path, os.stat_result] | None:
     """
 
     if log_error := _log_path_error(args.log):
-        print(f"Error: {log_error}.")
+        print(f"Error: {_shown(log_error)}.")
         return None
     if error := _argument_error(args):
-        print(f"Error: {error}")
+        print(f"Error: {_shown(error)}")
         return None
     try:
         image_files = _find_images(args.directory, args.recursive)
@@ -2658,7 +2687,7 @@ def _prepare_run(args: argparse.Namespace) -> dict[Path, os.stat_result] | None:
     try:
         setup_logging(args.log)
     except OSError as e:
-        print(f"Error: Could not open the log file '{args.log}': {e}")
+        print(_shown(f"Error: Could not open the log file '{args.log}': {e}"))
         return None
     return image_files
 

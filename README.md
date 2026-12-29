@@ -129,7 +129,7 @@ On Windows, write full paths (`"C:\Users\you\Pictures\memes"`): Command Prompt a
 
 - Files ending in `.jpg`, `.jpeg`, `.png`, `.webp` or `.gif` (any letter case, hidden files included). Other files are ignored.
 - img tagger goes by the image's real format, not its extension: a PNG named `.gif` is tagged as a PNG. Files that aren't valid images fail with `Unreadable image`, and images in other formats (BMP, MPO, ...) fail with `Unsupported file format`. Neither is sent to the model.
-- Files over 256 MiB fail without being read. Images over 250 megapixels fail when they'd have to be decoded (the copy for the model, or a repair). JPEGs are decoded at reduced size for the copy, so 200 MP phone photos work.
+- Files over 256 MiB fail without being read. Images over 100 megapixels (JPEG: 250) fail when they'd have to be decoded (the copy for the model, or a repair). JPEGs are decoded at reduced size for the copy, so 200 MP phone photos work. For animated WebP and APNG, a repair counts all frames together: 100 frames of 1280x960 are about 123 megapixels, so that file can't be repaired if its metadata is corrupt. Normal tagging counts only the first frame, and a normal `--clear` doesn't decode the image at all.
 - **Folder rules** (they stop other users from swapping files under img tagger):
   - Symlinked images and folders are refused; pass the real folder.
   - A `..` is allowed only at the start of the path (`../memes` works, `photos/../memes` doesn't).
@@ -191,7 +191,7 @@ If pyexiv2 reports broken metadata, img tagger prints `Warning: Corrupted metada
 | JPEG | Re-encoded (quality 95). Other EXIF (incl. GPS), XMP, IPTC and DPI are dropped. |
 | WebP | Re-encoded as **lossy** (quality 95), even if it was lossless. Other EXIF, XMP and IPTC are dropped. |
 | PNG | Stays lossless, but loses text chunks, DPI, other EXIF, XMP and IPTC. |
-| Animated WebP / APNG | Keep frames, timing and loop count. Images over 250 million pixels (all frames counted) fail with `Image too large to repair`. |
+| Animated WebP / APNG | Keep frames, timing and loop count. Images over 100 million pixels (all frames counted) fail with `Image too large to repair`. |
 
 ## Customising the prompt
 
