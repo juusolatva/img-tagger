@@ -1046,6 +1046,8 @@ def _image_edit(
                     _check_replacement(temporary, parent_fd, temp_stat)
                     # Unchanged, not just the same file: an edit by another program meanwhile must not be overwritten
                     _check_replacement(path, parent_fd, original, _same_version)
+                    # Its bytes too: an edit that keeps the size and mtime passes the check above
+                    _refuse_changed_source(_source_bytes(path, parent_fd)[:2], (data, original), path.name)
                     # Windows renames the still-open temporary through its handle
                     source_fd = output.fileno() if parent_fd is None else None
                     robust_replace(temporary, path, parent_fd=parent_fd, source_fd=source_fd)

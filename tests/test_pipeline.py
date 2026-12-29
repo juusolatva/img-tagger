@@ -401,7 +401,7 @@ class TestSnapshotPipeline:
         monkeypatch.setattr(img_tagger, "_source_bytes", counting)
         status, *_ = run_single(static_image)
         assert status == "SUCCESS"
-        assert reads == [False, True]  # the snapshot, then the edit
+        assert reads == [False, True, False]  # the snapshot, the edit, the check before replacing
 
     @pytest.mark.parametrize("how", ["replaced", "modified"])
     def test_file_changed_during_the_model_call_is_not_tagged(self, tmp_path, how):
